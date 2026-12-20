@@ -4,6 +4,8 @@ const { generate, generateAsync } = require('./generate');
 const { verify, verifyAsync } = require('./verify');
 const { dcrypt, dcryptAsync } = require('./dcrypt');
 const { watch, LicenseWatcher } = require('./watch');
+const { configure, resetConfiguration } = require('./config');
+const { createLicenseClient } = require('./client');
 const {
   generateKeyPair,
   derivePublicKey,
@@ -24,6 +26,9 @@ const {
 } = require('./errors');
 
 module.exports = {
+  configure,
+  resetConfiguration,
+  createLicenseClient,
   generate,
   generateAsync,
   verify,

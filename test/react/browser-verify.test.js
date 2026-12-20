@@ -19,42 +19,41 @@ const {
 } = require('../../src/crypto/envelope');
 const { normalizePrivateKey } = require('../../src/crypto/keys');
 
-describe('kit-license/react browser-verify (Web Crypto Ed25519)', () => {
+describe('@okennyd/kisense/react browser-verify (Web Crypto Ed25519)', () => {
   const { publicKey, privateKey } = generateKeyPair();
   const otherKeys = generateKeyPair();
 
   it('verifies a Node-generated v2 license using pure Web Crypto Ed25519 (PEM, DER Uint8Array, and CryptoKey)', async () => {
-    const data = { org: 'Vensale', seats: 30, unicode: '日本語 🚀' };
-    const key = generate(data, {
-      privateKey,
-      licenseId: 'lic-web-001',
+    const data = {
       product: 'vensale',
       customer: 'acme-corp',
       plan: 'enterprise',
       features: ['pos', 'analytics'],
       machineId: 'web-browser-1',
+      org: 'Vensale',
+      seats: 30,
+      unicode: '日本語 🚀',
+    };
+    const key = generate(data, {
+      privateKey,
+      licenseId: 'lic-web-001',
       expiry: '2029-12-31T23:59:59Z',
     });
 
     // 1. SPKI PEM string
     const resPem = await verifyBrowser(key, {
       publicKey,
-      product: 'vensale',
-      customer: 'acme-corp',
-      plan: ['pro', 'enterprise'],
-      requiredFeatures: ['pos'],
-      machineId: 'web-browser-1',
+      licenseId: 'lic-web-001',
     });
     assert.equal(resPem.valid, true);
     assert.equal(resPem.status, 'valid');
     assert.equal(resPem.version, 2);
     assert.equal(resPem.licenseId, 'lic-web-001');
     assert.deepEqual(resPem.data, data);
-    assert.deepEqual(resPem.metadata.features, ['pos', 'analytics']);
 
     // 2. Web Crypto CryptoKey
     const cryptoKey = await importEd25519PublicKey(publicKey);
-    const resCryptoKey = await verifyBrowser(key, { publicKey: cryptoKey, product: 'vensale' });
+    const resCryptoKey = await verifyBrowser(key, { publicKey: cryptoKey });
     assert.equal(resCryptoKey.valid, true);
 
     // 3. SPKI DER Uint8Array
@@ -69,10 +68,11 @@ describe('kit-license/react browser-verify (Web Crypto Ed25519)', () => {
 
   it('decompresses compressed payloads via DecompressionStream and blocks decompression bombs', async () => {
     const largeData = {
+      product: 'vensale',
       permissions: Array.from({ length: 120 }, (_, i) => `vensale.module.access_${i}`),
     };
-    const key = generate(largeData, { privateKey, product: 'vensale' });
-    const res = await verifyBrowser(key, { publicKey, product: 'vensale' });
+    const key = generate(largeData, { privateKey });
+    const res = await verifyBrowser(key, { publicKey });
     assert.equal(res.valid, true);
     assert.deepEqual(res.data, largeData);
 
@@ -103,23 +103,21 @@ describe('kit-license/react browser-verify (Web Crypto Ed25519)', () => {
 
   it('verifies encrypted v2 licenses using only publicKey without exposing confidential data', async () => {
     const key = generate(
-      { secretField: 'server-only' },
-      { privateKey, encryptionKey: generateEncryptionKey(), product: 'vensale' }
+      { product: 'vensale', secretField: 'server-only' },
+      { privateKey, encryptionKey: generateEncryptionKey() }
     );
-    const res = await verifyBrowser(key, { publicKey, product: 'vensale' });
+    const res = await verifyBrowser(key, { publicKey });
     assert.equal(res.valid, true);
     assert.equal(res.encrypted, true);
     assert.equal(res.data, null);
-    assert.equal(res.metadata.product, 'vensale');
   });
 
-  it('detects expiration, tampered keys, untrusted keys, metadata mismatches, revocation, and clock rollback', async () => {
+  it('detects expiration, tampered keys, untrusted keys, licenseId mismatches, revocation, and clock rollback', async () => {
     const key = generate(
-      { ok: true },
+      { ok: true, product: 'vensale' },
       {
         privateKey,
         licenseId: 'lic-exp-1',
-        product: 'vensale',
         issuedAt: '2027-01-01T00:00:00Z',
         expiry: '2027-06-01T00:00:00Z',
       }
@@ -150,14 +148,20 @@ describe('kit-license/react browser-verify (Web Crypto Ed25519)', () => {
     assert.equal(untrusted.valid, false);
     assert.equal(untrusted.errorCode, 'LICENSE_SIGNATURE_ERROR');
 
-    // Product mismatch
-    const wrongProd = await verifyBrowser(key, {
+    // Misplaced application-specific option rejected
+    await assert.rejects(
+      () => verifyBrowser(key, { publicKey, product: 'other-app' }),
+      (err) => err instanceof BrowserLicenseError && err.code === 'LICENSE_VALIDATION_ERROR'
+    );
+
+    // licenseId mismatch
+    const wrongId = await verifyBrowser(key, {
       publicKey,
-      product: 'other-app',
+      licenseId: 'other-id',
       now: Date.parse('2027-02-01T00:00:00Z'),
     });
-    assert.equal(wrongProd.valid, false);
-    assert.equal(wrongProd.errorCode, 'LICENSE_METADATA_ERROR');
+    assert.equal(wrongId.valid, false);
+    assert.equal(wrongId.errorCode, 'LICENSE_METADATA_ERROR');
 
     // Revoked
     const revoked = await verifyBrowser(key, {
@@ -259,21 +263,35 @@ describe('kit-license/react browser-verify (Web Crypto Ed25519)', () => {
     );
   });
 
-  it('produces identical verification semantics to Node.js verify() across the full 10-scenario compatibility matrix', async () => {
+  it('produces identical verification semantics to Node.js verify() across the full compatibility matrix', async () => {
     const now = Date.parse('2027-03-01T00:00:00Z');
     const k1 = generateKeyPair();
     const k2 = generateKeyPair();
 
     const validKey = generate(
-      { plan: 'enterprise', seats: 15 },
+      {
+        product: 'vensale',
+        customer: 'acme-corp',
+        plan: 'enterprise',
+        features: ['pos', 'reports'],
+        seats: 15,
+      },
       {
         privateKey,
         licenseId: 'parity-1',
         issuedAt: '2027-01-01T00:00:00Z',
         expiry: '2027-12-31T23:59:59Z',
-        product: 'vensale',
-        customer: 'acme-corp',
-        features: ['pos', 'reports'],
+      }
+    );
+
+    const encryptedKey = generate(
+      { secret: 'hidden-in-browser' },
+      {
+        privateKey,
+        encryptionKey: generateEncryptionKey(),
+        licenseId: 'parity-enc',
+        issuedAt: '2027-01-01T00:00:00Z',
+        expiry: '2027-12-31T23:59:59Z',
       }
     );
 
@@ -305,9 +323,9 @@ describe('kit-license/react browser-verify (Web Crypto Ed25519)', () => {
 
     const cases = [
       // 1. Valid license
-      { key: validKey, opts: { publicKey, product: 'vensale', customer: 'acme-corp', requiredFeatures: ['pos'], now } },
+      { key: validKey, opts: { publicKey, licenseId: 'parity-1', now } },
       // 2. Expired license
-      { key: validKey, opts: { publicKey, product: 'vensale', now: Date.parse('2028-01-01T00:00:00Z') } },
+      { key: validKey, opts: { publicKey, now: Date.parse('2028-01-01T00:00:00Z') } },
       // 3. Invalid signature (untrusted public key)
       { key: validKey, opts: { publicKey: otherKeys.publicKey, now } },
       // 4. Malformed license format
@@ -315,11 +333,10 @@ describe('kit-license/react browser-verify (Web Crypto Ed25519)', () => {
       { key: '1234--5678-9012', opts: { publicKey, now } },
       // 5. Revoked license
       { key: validKey, opts: { publicKey, revokedLicenseIds: ['parity-1'], now } },
-      // 6. Product & customer mismatches
-      { key: validKey, opts: { publicKey, product: 'other', now } },
-      { key: validKey, opts: { publicKey, customer: 'other-corp', now } },
-      // 7. Missing required features
-      { key: validKey, opts: { publicKey, requiredFeatures: ['pos', 'sso'], now } },
+      // 6. licenseId mismatch
+      { key: validKey, opts: { publicKey, licenseId: 'wrong-id', now } },
+      // 7. Encrypted v2 verified with publicKey only
+      { key: encryptedKey, opts: { publicKey, now } },
       // 8. Clock rollback
       { key: validKey, opts: { publicKey, now: Date.parse('2026-01-01T00:00:00Z') } },
       // 9. Public-key rotation (valid & mismatched keyId)

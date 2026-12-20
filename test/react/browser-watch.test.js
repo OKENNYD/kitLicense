@@ -9,7 +9,7 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-describe('kit-license/react browser-watch', () => {
+describe('@okennyd/kisense/react browser-watch', () => {
   const { publicKey, privateKey } = generateKeyPair();
 
   it('verifies immediately, emits "expired" promptly via direct expiry timer, and handles renewal via updateKey()', async () => {
@@ -24,8 +24,10 @@ describe('kit-license/react browser-watch', () => {
 
     const events = [];
     // Long 60s interval proves direct expiration timeout fires promptly
-    const watcher = watchBrowser(soonKey, { publicKey, interval: 60_000, autoStart: false });
+    const watcher = watchBrowser(soonKey, { publicKey, interval: 60, autoStart: false });
     assert.ok(watcher instanceof BrowserLicenseWatcher);
+    assert.equal(watcher.interval, 60);
+    assert.equal(watcher.intervalMs, 60_000);
 
     watcher.on('valid', (s) => events.push(`valid:${s.licenseId}`));
     watcher.on('expired', (s) => events.push(`expired:${s.licenseId}`));
@@ -70,7 +72,7 @@ describe('kit-license/react browser-watch', () => {
     const invalidEvents = [];
     const watcher = watchBrowser(key, {
       publicKey,
-      interval: 25,
+      interval: 0.025,
       clockToleranceMs: 5000,
       now: () => fakeNow,
     });
@@ -89,7 +91,7 @@ describe('kit-license/react browser-watch', () => {
     // Infrastructure error from failing server verifier
     const errors = [];
     const srvWatcher = watchBrowser(key, {
-      interval: 1000,
+      interval: 1,
       verifier: async () => {
         throw new Error('Backend unreachable');
       },

@@ -2,13 +2,15 @@
 
 /**
  * Pure Web Standards (Web Crypto Ed25519 + DecompressionStream) browser-compatible
- * v2 license verifier. Contains ZERO Node.js built-in imports and ZERO Buffer usage.
+ * v2 license verifier for `@okennyd/kisense/react`.
+ * Contains ZERO Node.js built-in imports and ZERO Buffer usage.
  *
  * Security policy:
- * - Never accepts private signing keys or legacy symmetric secrets in browser code.
+ * - Never accepts private signing keys, encryption keys, or legacy symmetric secrets in browser code.
  * - Strictly verifies the 64-byte Ed25519 signature over raw envelope bytes BEFORE
  *   parsing any header fields, JSON metadata, or compressed payload bytes.
- * - Supports optional server-side verification via `options.verifier` or `options.verifyUrl`.
+ * - Supports optional configured defaults via `configure({ publicKey })` and optional
+ *   server-side verification via `options.verifier` or `options.verifyUrl`.
  */
 
 const FORMAT_VERSION_V1 = 0x01;
@@ -28,6 +30,9 @@ const V2_ALL_FLAGS =
 const DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024;
 const MAX_ALLOWED_PAYLOAD_BYTES = 1024 * 1024;
 const DEFAULT_CLOCK_TOLERANCE_MS = 60_000;
+const MAX_INTERVAL_MS = 2147483647;
+const MAX_INTERVAL_SECONDS = Math.floor(MAX_INTERVAL_MS / 1000);
+const DEFAULT_INTERVAL_SECONDS = 1;
 const MAX_PUBLIC_KEYS = 32;
 const MAX_META_BYTES = 8192;
 const MAX_LICENSE_ID_BYTES = 128;
@@ -44,11 +49,49 @@ const ALLOWED_META_KEYS = new Set([
   'machineId',
 ]);
 
+const APPLICATION_DATA_FIELDS = new Set([
+  'product',
+  'customer',
+  'plan',
+  'features',
+  'requiredFeatures',
+  'machineId',
+  'seats',
+  'region',
+  'limits',
+]);
+
+const BROWSER_VERIFY_ALLOWED_OPTIONS = new Set([
+  'publicKey',
+  'publicKeys',
+  'verifier',
+  'verifyUrl',
+  'fetchOptions',
+  'fetch',
+  'now',
+  'clockToleranceMs',
+  'length',
+  'strictLength',
+  'maxPayloadBytes',
+  'licenseId',
+  'revokedLicenseIds',
+]);
+
+const BROWSER_CONFIG_ALLOWED_KEYS = new Set([
+  'publicKey',
+  'publicKeys',
+  'verifier',
+  'verifyUrl',
+  'fetchOptions',
+  'fetch',
+  'clockToleranceMs',
+  'maxPayloadBytes',
+  'interval',
+  'revokedLicenseIds',
+]);
+
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
-/**
- * Browser-safe error class mirroring core LicenseError structure.
- */
 class BrowserLicenseError extends Error {
   constructor(message, code = 'LICENSE_ERROR', details = undefined) {
     super(message);
@@ -69,10 +112,47 @@ function isPlainObject(value) {
 }
 
 function isCryptoKey(value) {
-  return (
-    typeof CryptoKey !== 'undefined' &&
-    value instanceof CryptoKey
-  );
+  return typeof CryptoKey !== 'undefined' && value instanceof CryptoKey;
+}
+
+function assertBrowserSecurityBoundary(options) {
+  if (options.privateKey !== undefined && options.privateKey !== null) {
+    throw new BrowserLicenseError(
+      'Private signing keys must never be exposed in browser/React code. Provide only "publicKey" or "publicKeys".',
+      'LICENSE_KEY_ERROR'
+    );
+  }
+  if (options.secret !== undefined && options.secret !== null) {
+    throw new BrowserLicenseError(
+      'Legacy symmetric secrets must not be exposed in browser/React code. Use Ed25519 public-key verification or server-side verification.',
+      'LICENSE_KEY_ERROR'
+    );
+  }
+  if (options.encryptionKey !== undefined && options.encryptionKey !== null) {
+    throw new BrowserLicenseError(
+      'Encryption keys must not be exposed in browser/React code. Decrypt confidential payloads on the server.',
+      'LICENSE_KEY_ERROR'
+    );
+  }
+}
+
+function assertAllowedBrowserOptions(options, allowedSet, contextName) {
+  assertBrowserSecurityBoundary(options);
+  for (const key of Object.keys(options)) {
+    if (allowedSet.has(key)) continue;
+    if (APPLICATION_DATA_FIELDS.has(key)) {
+      throw new BrowserLicenseError(
+        `Option "${key}" is application-specific metadata and is not allowed in ${contextName} options. Inspect "result.data" after verification instead.`,
+        'LICENSE_VALIDATION_ERROR',
+        { option: key }
+      );
+    }
+    throw new BrowserLicenseError(
+      `Unsupported option "${key}" passed to ${contextName}.`,
+      'LICENSE_VALIDATION_ERROR',
+      { option: key }
+    );
+  }
 }
 
 function validateOptionalBoolean(value, name, defaultValue) {
@@ -109,6 +189,32 @@ function validateLength(length) {
     );
   }
   return length;
+}
+
+function validateIntervalSecondsBrowser(intervalSeconds) {
+  if (intervalSeconds === undefined || intervalSeconds === null) {
+    return { intervalSeconds: DEFAULT_INTERVAL_SECONDS, intervalMs: 1000 };
+  }
+  if (
+    typeof intervalSeconds !== 'number' ||
+    !Number.isFinite(intervalSeconds) ||
+    intervalSeconds <= 0 ||
+    intervalSeconds > MAX_INTERVAL_SECONDS
+  ) {
+    throw new BrowserLicenseError(
+      `Option "interval" must be a positive number of seconds up to ${MAX_INTERVAL_SECONDS}.`,
+      'LICENSE_VALIDATION_ERROR'
+    );
+  }
+  const rawMs = intervalSeconds * 1000;
+  const intervalMs = Math.round(rawMs);
+  if (intervalMs < 1 || intervalMs > MAX_INTERVAL_MS || Math.abs(rawMs - intervalMs) > 1e-9) {
+    throw new BrowserLicenseError(
+      'Option "interval" (in seconds) must resolve to a whole positive number of milliseconds (minimum 0.001 seconds).',
+      'LICENSE_VALIDATION_ERROR'
+    );
+  }
+  return { intervalSeconds, intervalMs };
 }
 
 function validateMaxPayloadBytes(maxPayloadBytes) {
@@ -182,12 +288,6 @@ function base64ToBytes(base64) {
   return bytes;
 }
 
-/**
- * Parse an SPKI PEM string into DER Uint8Array, rejecting private keys.
- *
- * @param {string} pem
- * @returns {Uint8Array}
- */
 function spkiPemToDer(pem) {
   if (pem.includes('PRIVATE KEY')) {
     throw new BrowserLicenseError(
@@ -205,26 +305,10 @@ function spkiPemToDer(pem) {
   return base64ToBytes(match[1]);
 }
 
-/**
- * Import an Ed25519 public verification key into Web Crypto SubtleCrypto.
- * Accepts SPKI PEM string, SPKI DER Uint8Array, or Web Crypto CryptoKey.
- *
- * @param {string|Uint8Array|CryptoKey} keyInput
- * @returns {Promise<CryptoKey>}
- */
-async function importEd25519PublicKey(keyInput) {
-  const subtle = globalThis.crypto && globalThis.crypto.subtle;
-  if (!subtle) {
-    throw new BrowserLicenseError(
-      'Web Crypto API (crypto.subtle) is unavailable in this environment.',
-      'LICENSE_CRYPTO_UNAVAILABLE'
-    );
-  }
-
+function validatePublicKeyFormatSync(keyInput) {
   if (keyInput === undefined || keyInput === null) {
     throw new BrowserLicenseError('Option "publicKey" is required.', 'LICENSE_KEY_ERROR');
   }
-
   if (isCryptoKey(keyInput)) {
     if (keyInput.type !== 'public') {
       throw new BrowserLicenseError(
@@ -238,13 +322,13 @@ async function importEd25519PublicKey(keyInput) {
         'LICENSE_KEY_ERROR'
       );
     }
-    return keyInput;
+    return;
   }
-
-  let derBytes;
   if (typeof keyInput === 'string') {
-    derBytes = spkiPemToDer(keyInput);
-  } else if (keyInput instanceof Uint8Array) {
+    spkiPemToDer(keyInput);
+    return;
+  }
+  if (keyInput instanceof Uint8Array) {
     if (keyInput.length === 0) {
       throw new BrowserLicenseError('Public key bytes must not be empty.', 'LICENSE_KEY_ERROR');
     }
@@ -255,14 +339,40 @@ async function importEd25519PublicKey(keyInput) {
         'LICENSE_KEY_ERROR'
       );
     }
+    return;
+  }
+  throw new BrowserLicenseError(
+    'Public key must be an SPKI PEM string, Uint8Array, or Web Crypto CryptoKey.',
+    'LICENSE_KEY_ERROR'
+  );
+}
+
+/**
+ * Import an Ed25519 public verification key into Web Crypto SubtleCrypto.
+ */
+async function importEd25519PublicKey(keyInput) {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (!subtle) {
+    throw new BrowserLicenseError(
+      'Web Crypto API (crypto.subtle) is unavailable in this environment.',
+      'LICENSE_CRYPTO_UNAVAILABLE'
+    );
+  }
+
+  validatePublicKeyFormatSync(keyInput);
+
+  if (isCryptoKey(keyInput)) {
+    return keyInput;
+  }
+
+  let derBytes;
+  if (typeof keyInput === 'string') {
+    derBytes = spkiPemToDer(keyInput);
+  } else {
+    const textPreview = new TextDecoder().decode(keyInput);
     derBytes = textPreview.includes('-----BEGIN PUBLIC KEY-----')
       ? spkiPemToDer(textPreview)
       : keyInput;
-  } else {
-    throw new BrowserLicenseError(
-      'Public key must be an SPKI PEM string, Uint8Array, or Web Crypto CryptoKey.',
-      'LICENSE_KEY_ERROR'
-    );
   }
 
   try {
@@ -275,14 +385,114 @@ async function importEd25519PublicKey(keyInput) {
   }
 }
 
+// Browser-only default configuration (never stores privateKey, secret, or encryptionKey)
+let browserDefaultConfig = Object.freeze({});
+
 /**
- * Parse and validate formatted 4-digit numeric license key into raw Uint8Array envelope.
+ * Configure default browser verification settings for `@okennyd/kisense/react`.
+ * Strictly forbids `privateKey`, `secret`, and `encryptionKey`.
  *
- * @param {unknown} key
- * @param {number} maxPayloadBytes
- * @param {number|null} expectedLength
- * @returns {{ envelope: Uint8Array, digitLength: number }}
+ * @param {object} config
  */
+function configure(config) {
+  if (!isPlainObject(config)) {
+    throw new BrowserLicenseError('Configuration must be a non-null plain object.', 'LICENSE_VALIDATION_ERROR');
+  }
+  assertAllowedBrowserOptions(config, BROWSER_CONFIG_ALLOWED_KEYS, 'configure()');
+
+  if (Object.keys(config).length === 0) {
+    throw new BrowserLicenseError(
+      'configure() requires at least one option (e.g. "publicKey", "publicKeys", "verifyUrl", or "verifier").',
+      'LICENSE_VALIDATION_ERROR'
+    );
+  }
+
+  if (config.publicKey !== undefined && config.publicKey !== null) {
+    validatePublicKeyFormatSync(config.publicKey);
+  }
+  if (config.publicKeys !== undefined && config.publicKeys !== null) {
+    if (Array.isArray(config.publicKeys)) {
+      if (config.publicKeys.length === 0 || config.publicKeys.length > MAX_PUBLIC_KEYS) {
+        throw new BrowserLicenseError(
+          `Option "publicKeys" array must contain between 1 and ${MAX_PUBLIC_KEYS} keys.`,
+          'LICENSE_KEY_ERROR'
+        );
+      }
+      for (const k of config.publicKeys) validatePublicKeyFormatSync(k);
+    } else if (isPlainObject(config.publicKeys)) {
+      const entries = Object.entries(config.publicKeys);
+      if (entries.length === 0 || entries.length > MAX_PUBLIC_KEYS) {
+        throw new BrowserLicenseError(
+          `Option "publicKeys" map must contain between 1 and ${MAX_PUBLIC_KEYS} keys.`,
+          'LICENSE_KEY_ERROR'
+        );
+      }
+      for (const [, k] of entries) validatePublicKeyFormatSync(k);
+    } else {
+      throw new BrowserLicenseError(
+        'Option "publicKeys" must be an array or plain keyId-to-publicKey map.',
+        'LICENSE_KEY_ERROR'
+      );
+    }
+  }
+
+  if (config.verifier !== undefined && typeof config.verifier !== 'function') {
+    throw new BrowserLicenseError('Option "verifier" must be a function.', 'LICENSE_VALIDATION_ERROR');
+  }
+  if (
+    config.verifyUrl !== undefined &&
+    (typeof config.verifyUrl !== 'string' || config.verifyUrl.trim().length === 0)
+  ) {
+    throw new BrowserLicenseError('Option "verifyUrl" must be a non-empty URL string.', 'LICENSE_VALIDATION_ERROR');
+  }
+  validateIntervalSecondsBrowser(config.interval);
+  validateMaxPayloadBytes(config.maxPayloadBytes);
+  validateClockTolerance(config.clockToleranceMs);
+  normalizeRevocationChecker(config.revokedLicenseIds);
+
+  browserDefaultConfig = Object.freeze({ ...config });
+}
+
+function resetConfiguration() {
+  browserDefaultConfig = Object.freeze({});
+}
+
+function getBrowserDefaultConfig() {
+  return browserDefaultConfig;
+}
+
+function mergeBrowserConfig(explicitOptions, allowedSet) {
+  const merged = {};
+  for (const k of Object.keys(browserDefaultConfig)) {
+    if (allowedSet.has(k) && browserDefaultConfig[k] !== undefined) {
+      merged[k] = browserDefaultConfig[k];
+    }
+  }
+
+  if (explicitOptions === undefined) {
+    return merged;
+  }
+
+  if (!isPlainObject(explicitOptions)) {
+    throw new BrowserLicenseError('Options must be a non-null plain object.', 'LICENSE_VALIDATION_ERROR');
+  }
+
+  if (explicitOptions.publicKey !== undefined || explicitOptions.publicKeys !== undefined) {
+    delete merged.publicKey;
+    delete merged.publicKeys;
+  }
+  if (explicitOptions.verifier !== undefined || explicitOptions.verifyUrl !== undefined) {
+    delete merged.verifier;
+    delete merged.verifyUrl;
+  }
+
+  for (const [k, v] of Object.entries(explicitOptions)) {
+    merged[k] = v;
+  }
+
+  return merged;
+}
+
 function parseNumericLicenseBrowser(key, maxPayloadBytes, expectedLength) {
   if (typeof key !== 'string' || key.length === 0) {
     throw new BrowserLicenseError('License key must be a non-empty string.', 'LICENSE_FORMAT_ERROR');
@@ -440,14 +650,6 @@ function validateParsedMetadata(rawMeta) {
   };
 }
 
-/**
- * Inflate raw-deflate compressed bytes using Web Streams DecompressionStream
- * while enforcing an exact byte ceiling (`maxPayloadBytes`) to prevent zip bombs.
- *
- * @param {Uint8Array} compressedBytes
- * @param {number} maxPayloadBytes
- * @returns {Promise<Uint8Array>}
- */
 async function inflateRawBounded(compressedBytes, maxPayloadBytes) {
   if (typeof DecompressionStream === 'undefined') {
     throw new BrowserLicenseError(
@@ -462,7 +664,6 @@ async function inflateRawBounded(compressedBytes, maxPayloadBytes) {
     const reader = stream.readable.getReader();
 
     const writePromise = writer.write(compressedBytes).then(() => writer.close());
-    // Prevent unhandled rejection if reader aborts early due to size cap
     writePromise.catch(() => {});
 
     const chunks = [];
@@ -663,46 +864,13 @@ function normalizeRevocationChecker(revoked) {
   );
 }
 
-function validateConstraints(options) {
-  const product = validateOptionalString(options.product, 'product', 128);
-  const customer = validateOptionalString(options.customer, 'customer', 128);
+function validateVerificationConstraints(options) {
   const licenseId = validateOptionalString(options.licenseId, 'licenseId', 128);
-  const machineId = validateOptionalString(options.machineId, 'machineId', 128);
   const isRevoked = normalizeRevocationChecker(options.revokedLicenseIds);
-
-  let plan;
-  if (options.plan !== undefined && options.plan !== null) {
-    if (typeof options.plan === 'string') {
-      plan = [validateOptionalString(options.plan, 'plan', 64)];
-    } else if (Array.isArray(options.plan) && options.plan.length > 0) {
-      plan = options.plan.map((p) => validateOptionalString(p, 'plan', 64));
-    } else {
-      throw new BrowserLicenseError(
-        'Option "plan" must be a non-empty string or non-empty array of strings.',
-        'LICENSE_VALIDATION_ERROR'
-      );
-    }
-  }
-
-  let requiredFeatures;
-  if (options.requiredFeatures !== undefined && options.requiredFeatures !== null) {
-    if (!Array.isArray(options.requiredFeatures)) {
-      throw new BrowserLicenseError(
-        'Option "requiredFeatures" must be an array of non-empty strings.',
-        'LICENSE_VALIDATION_ERROR'
-      );
-    }
-    requiredFeatures = options.requiredFeatures.map((f) =>
-      validateOptionalString(f, 'requiredFeatures', 64)
-    );
-  }
-
-  return { product, customer, plan, requiredFeatures, licenseId, machineId, isRevoked };
+  return { licenseId, isRevoked };
 }
 
-function assertMetadataMatches(unpacked, constraints) {
-  const meta = unpacked.metadata;
-
+function assertConstraintsMatch(unpacked, constraints) {
   if (constraints.isRevoked && constraints.isRevoked(unpacked.licenseId)) {
     throw new BrowserLicenseError(
       `License "${unpacked.licenseId}" has been revoked.`,
@@ -714,40 +882,6 @@ function assertMetadataMatches(unpacked, constraints) {
       `License ID mismatch: expected "${constraints.licenseId}", received "${unpacked.licenseId}".`,
       'LICENSE_METADATA_ERROR'
     );
-  }
-  if (constraints.product && meta.product !== constraints.product) {
-    throw new BrowserLicenseError(
-      `License product mismatch: expected "${constraints.product}", received "${meta.product ?? 'none'}".`,
-      'LICENSE_METADATA_ERROR'
-    );
-  }
-  if (constraints.customer && meta.customer !== constraints.customer) {
-    throw new BrowserLicenseError(
-      `License customer mismatch: expected "${constraints.customer}", received "${meta.customer ?? 'none'}".`,
-      'LICENSE_METADATA_ERROR'
-    );
-  }
-  if (constraints.machineId && meta.machineId !== constraints.machineId) {
-    throw new BrowserLicenseError(
-      `License machine binding mismatch: expected "${constraints.machineId}", received "${meta.machineId ?? 'none'}".`,
-      'LICENSE_METADATA_ERROR'
-    );
-  }
-  if (constraints.plan && !constraints.plan.includes(meta.plan)) {
-    throw new BrowserLicenseError(
-      `License plan mismatch: expected one of [${constraints.plan.join(', ')}], received "${meta.plan ?? 'none'}".`,
-      'LICENSE_METADATA_ERROR'
-    );
-  }
-  if (constraints.requiredFeatures && constraints.requiredFeatures.length > 0) {
-    const featSet = new Set(meta.features);
-    const missing = constraints.requiredFeatures.filter((f) => !featSet.has(f));
-    if (missing.length > 0) {
-      throw new BrowserLicenseError(
-        `License is missing required feature(s): ${missing.join(', ')}.`,
-        'LICENSE_METADATA_ERROR'
-      );
-    }
   }
 }
 
@@ -824,15 +958,6 @@ const LICENSE_DEFECT_CODES = new Set([
   'LICENSE_EXPIRED_ERROR',
 ]);
 
-/**
- * Perform optional server-side license verification via `options.verifyUrl` or `options.verifier`.
- * Infrastructure/network failures throw so callers can distinguish unavailable verification
- * from invalid or expired licenses.
- *
- * @param {string} key
- * @param {object} options
- * @param {AbortSignal} [signal]
- */
 async function verifyViaServer(key, options, signal) {
   if (typeof options.verifier === 'function') {
     const result = await options.verifier(key, { signal });
@@ -890,38 +1015,18 @@ async function verifyViaServer(key, options, signal) {
 }
 
 /**
- * Verify a numeric v2 Ed25519 license key in browser or universal JavaScript environments
- * using Web Crypto API (or optional server-side verification via `verifier` / `verifyUrl`).
- *
- * Configuration errors and server/crypto availability errors reject the Promise.
- * License defects (malformed, tampered, wrong key, metadata mismatch, revoked, clock rollback)
- * resolve to `{ valid: false, status: 'invalid', ... }`.
- * Expired licenses resolve to `{ valid: false, status: 'expired', expired: true, ... }`.
+ * Verify a numeric v2 Ed25519 license key in browser environments using Web Crypto API
+ * (or optional server-side verification via `verifier` / `verifyUrl`).
+ * Supports defaults configured via `configure({ publicKey })`.
  *
  * @param {string} key Numeric license key.
- * @param {object} options
+ * @param {object} [explicitOptions]
  * @param {AbortSignal} [signal]
  */
-async function verifyBrowser(key, options, signal) {
-  if (!isPlainObject(options)) {
-    throw new BrowserLicenseError('Options must be a non-null plain object.', 'LICENSE_VALIDATION_ERROR');
-  }
+async function verifyBrowser(key, explicitOptions, signal) {
+  const options = mergeBrowserConfig(explicitOptions, BROWSER_VERIFY_ALLOWED_OPTIONS);
+  assertAllowedBrowserOptions(options, BROWSER_VERIFY_ALLOWED_OPTIONS, 'verifyBrowser()');
 
-  // Enforce frontend security boundary: forbid private signing keys and symmetric secrets
-  if (options.privateKey !== undefined && options.privateKey !== null) {
-    throw new BrowserLicenseError(
-      'Private signing keys must never be exposed in browser/React code. Provide only "publicKey" or "publicKeys".',
-      'LICENSE_KEY_ERROR'
-    );
-  }
-  if (options.secret !== undefined && options.secret !== null) {
-    throw new BrowserLicenseError(
-      'Legacy symmetric secrets must not be exposed in browser/React code. Migrate to Ed25519 v2 public-key verification or use server-side verification.',
-      'LICENSE_KEY_ERROR'
-    );
-  }
-
-  // Optional server-side verification mode
   if (options.verifier !== undefined || options.verifyUrl !== undefined) {
     if (options.verifier !== undefined && typeof options.verifier !== 'function') {
       throw new BrowserLicenseError('Option "verifier" must be a function.', 'LICENSE_VALIDATION_ERROR');
@@ -938,17 +1043,16 @@ async function verifyBrowser(key, options, signal) {
     return verifyViaServer(key, options, signal);
   }
 
-  // Browser Web Crypto verification mode
   const targetLength = validateLength(options.length);
   const strictLength = validateOptionalBoolean(options.strictLength, 'strictLength', false);
   const maxPayloadBytes = validateMaxPayloadBytes(options.maxPayloadBytes);
   const clockToleranceMs = validateClockTolerance(options.clockToleranceMs);
-  const constraints = validateConstraints(options);
+  const constraints = validateVerificationConstraints(options);
   const verificationKeys = await normalizeBrowserVerificationKeys(options);
 
   if (verificationKeys.entries.length === 0) {
     throw new BrowserLicenseError(
-      'Option "publicKey", "publicKeys", "verifier", or "verifyUrl" must be provided.',
+      'Option "publicKey", "publicKeys", "verifier", or "verifyUrl" must be provided or configured via configure().',
       'LICENSE_VALIDATION_ERROR'
     );
   }
@@ -993,7 +1097,6 @@ async function verifyBrowser(key, options, signal) {
       );
     }
 
-    // Strict verify-before-parse via Web Crypto SubtleCrypto
     const signedRegion = envelope.subarray(0, envelope.length - ED25519_SIGNATURE_LENGTH);
     const signature = envelope.subarray(envelope.length - ED25519_SIGNATURE_LENGTH);
     const subtle = globalThis.crypto.subtle;
@@ -1013,10 +1116,8 @@ async function verifyBrowser(key, options, signal) {
       );
     }
 
-    // Safe to unpack authenticated envelope now
     const unpacked = unpackV2EnvelopeBrowser(envelope);
 
-    // Confirm signed keyId matches the verified publicKeys map entry
     if (verificationKeys.keyMap && unpacked.metadata.keyId !== null) {
       const signedKeyId = unpacked.metadata.keyId;
       const expectedKeyObj = verificationKeys.keyMap.get(signedKeyId);
@@ -1035,7 +1136,7 @@ async function verifyBrowser(key, options, signal) {
       }
     }
 
-    assertMetadataMatches(unpacked, constraints);
+    assertConstraintsMatch(unpacked, constraints);
 
     if (nowMs < unpacked.issuedAtMs - clockToleranceMs) {
       throw new BrowserLicenseError(
@@ -1144,7 +1245,18 @@ async function verifyBrowser(key, options, signal) {
 }
 
 module.exports = {
+  BROWSER_VERIFY_ALLOWED_OPTIONS,
+  BROWSER_CONFIG_ALLOWED_KEYS,
+  MAX_INTERVAL_MS,
+  MAX_INTERVAL_SECONDS,
+  DEFAULT_INTERVAL_SECONDS,
   BrowserLicenseError,
+  configure,
+  resetConfiguration,
+  getBrowserDefaultConfig,
+  mergeBrowserConfig,
+  assertAllowedBrowserOptions,
+  validateIntervalSecondsBrowser,
   verifyBrowser,
   importEd25519PublicKey,
   parseNumericLicenseBrowser,

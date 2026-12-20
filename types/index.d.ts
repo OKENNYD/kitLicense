@@ -22,6 +22,7 @@ export type {
   KeyFormat,
   RevocationChecker,
   GenerateKeyPairOptions,
+  LicenseConfig,
   BaseLicenseOptions,
   GenerateV2Options,
   GenerateLegacyV1Options,
@@ -49,8 +50,12 @@ export type {
   LicenseResult,
   LicenseVerificationResult,
   Ed25519KeyPair,
+  LicenseClient,
 } from './license.js';
 export {
+  configure,
+  resetConfiguration,
+  createLicenseClient,
   generateKeyPair,
   derivePublicKey,
   generateEncryptionKey,
@@ -86,6 +91,9 @@ import {
   LicenseExpiredError,
 } from './errors.js';
 import {
+  configure,
+  resetConfiguration,
+  createLicenseClient,
   generateKeyPair,
   derivePublicKey,
   generateEncryptionKey,
@@ -99,10 +107,13 @@ import {
 import { LicenseWatcher, watch } from './watcher.js';
 
 /**
- * Default namespace export matching both `const license = require('kit-license')`
- * and `import license from 'kit-license'`.
+ * Default namespace export matching both `const license = require('@okennyd/kisense')`
+ * and `import license from '@okennyd/kisense'`.
  */
-declare const kitLicense: {
+declare const kisense: {
+  readonly configure: typeof configure;
+  readonly resetConfiguration: typeof resetConfiguration;
+  readonly createLicenseClient: typeof createLicenseClient;
   readonly generate: typeof generate;
   readonly generateAsync: typeof generateAsync;
   readonly verify: typeof verify;
@@ -127,4 +138,4 @@ declare const kitLicense: {
   readonly LicenseExpiredError: typeof LicenseExpiredError;
 };
 
-export default kitLicense;
+export default kisense;

@@ -34,13 +34,41 @@ export type ServerLicenseVerifier<T extends LicenseData = LicenseData> = (
 ) => Promise<LicenseResult<T>>;
 
 /**
- * Verification options for browser-side Web Crypto Ed25519 verification or
- * optional server-side verification (`verifier` / `verifyUrl`).
+ * Browser-safe default configuration for `@okennyd/kisense/react`.
  *
- * Security boundary: `privateKey` and legacy symmetric `secret` are rejected in browser code.
+ * Security boundary: `privateKey`, `secret`, and `encryptionKey` are strictly forbidden.
+ */
+export interface BrowserLicenseConfig<T extends LicenseData = LicenseData> {
+  /** Default Ed25519 public verification key (SPKI PEM, SPKI DER `Uint8Array`, or Web Crypto `CryptoKey`). */
+  publicKey?: BrowserPublicKeyInput;
+  /** Default Ed25519 public key collection for zero-downtime key rotation (max 32 keys). */
+  publicKeys?: BrowserPublicKeyCollection;
+  /** Default custom async server-side verifier function. */
+  verifier?: ServerLicenseVerifier<T>;
+  /** Default backend verification endpoint URL (POSTs `{ license }` as JSON). */
+  verifyUrl?: string;
+  /** Default `fetch` RequestInit overrides used with `verifyUrl`. */
+  fetchOptions?: RequestInit;
+  /** Default custom `fetch` implementation used with `verifyUrl`. */
+  fetch?: typeof globalThis.fetch;
+  /** Default watcher polling interval in **seconds**. @default 1 */
+  interval?: number;
+  /** Default backward clock skew relative to `issuedAt` in ms. @default 60000 */
+  clockToleranceMs?: number;
+  /** Default maximum allowed payload size in bytes. @default 65536 */
+  maxPayloadBytes?: number;
+  /** Default revocation list, `Set`, or synchronous boolean predicate. */
+  revokedLicenseIds?: RevocationChecker;
+}
+
+/**
+ * Simplified verification options for browser-side Web Crypto Ed25519 verification
+ * or optional server-side verification (`verifier` / `verifyUrl`).
+ *
+ * Security boundary: `privateKey`, `secret`, and `encryptionKey` are rejected in browser code.
  */
 export interface BrowserVerifyOptions<T extends LicenseData = LicenseData> {
-  /** Ed25519 public verification key (SPKI PEM, SPKI DER `Uint8Array`, or Web Crypto `CryptoKey`). */
+  /** Ed25519 public verification key (optional if configured via `configure({ publicKey })`). */
   publicKey?: BrowserPublicKeyInput;
   /** Multiple Ed25519 public keys (array or `{ [keyId]: publicKey }` map, max 32 keys). */
   publicKeys?: BrowserPublicKeyCollection;
@@ -52,18 +80,8 @@ export interface BrowserVerifyOptions<T extends LicenseData = LicenseData> {
   fetchOptions?: RequestInit;
   /** Optional custom `fetch` implementation used with `verifyUrl`. */
   fetch?: typeof globalThis.fetch;
-  /** Require exact signed `product` metadata match. */
-  product?: string;
-  /** Require exact signed `customer` metadata match. */
-  customer?: string;
-  /** Require signed `plan` metadata match (single plan or allowed list). */
-  plan?: string | string[];
-  /** Require all listed feature flags to be present in signed metadata. */
-  requiredFeatures?: string[];
   /** Require exact signed `licenseId` match. */
   licenseId?: string;
-  /** Require exact signed `machineId` metadata match. */
-  machineId?: string;
   /** Optional array, `Set`, or synchronous boolean predicate of revoked license IDs. */
   revokedLicenseIds?: RevocationChecker;
   /** Optional clock override (`Date`, safe integer ms, or clock function). */
@@ -80,12 +98,14 @@ export interface BrowserVerifyOptions<T extends LicenseData = LicenseData> {
 
 /**
  * Options for {@link watchBrowser}.
+ *
+ * `interval` is specified in **seconds** (converted to milliseconds internally).
  */
 export interface BrowserWatchOptions<T extends LicenseData = LicenseData>
   extends Omit<BrowserVerifyOptions<T>, 'now'> {
   /** Dynamic clock function returning a `Date` or epoch ms. @default () => Date.now() */
   now?: ClockFunction;
-  /** Periodic polling interval in milliseconds (positive integer). @default 1000 */
+  /** Periodic polling interval in **seconds** (e.g. `30` for 30 seconds). @default 1 */
   interval?: number;
   /** Automatically start monitoring on creation. @default true */
   autoStart?: boolean;
@@ -100,7 +120,7 @@ export interface BrowserWatchOptions<T extends LicenseData = LicenseData>
  */
 export interface UseLicenseOptions<T extends LicenseData = LicenseData>
   extends BrowserWatchOptions<T> {
-  /** Alias for `interval`: how frequently to recheck the license in milliseconds. @default 1000 */
+  /** Alias for `interval`: how frequently to recheck the license in **seconds**. @default 1 */
   checkInterval?: number;
   /** Callback invoked when the license status changes or is renewed. */
   onStatusChange?: (
@@ -126,7 +146,7 @@ export interface UseLicenseResult<T extends LicenseData = LicenseData> {
   readonly valid: boolean;
   /** `true` when the verified license has expired. */
   readonly expired: boolean;
-  /** `true` when the license failed format, signature, metadata, revocation, or clock checks. */
+  /** `true` when the license failed format, signature, revocation, or clock checks. */
   readonly invalid: boolean;
   /** Verification infrastructure, network, or configuration error (distinct from invalid/expired). */
   readonly error: Error | null;
@@ -144,13 +164,16 @@ export interface UseLicenseResult<T extends LicenseData = LicenseData> {
 export interface LicenseGuardProps<T extends LicenseData = LicenseData> {
   /** Numeric license key to verify and monitor. */
   license: string;
-  /** Verification configuration (`publicKey` / `publicKeys`, metadata constraints, or `verifyUrl` / `verifier`). */
-  options: BrowserVerifyOptions<T>;
+  /**
+   * Verification configuration (`publicKey` / `publicKeys`, or `verifyUrl` / `verifier`).
+   * Optional when default public verification keys have been configured via `configure()`.
+   */
+  options?: BrowserVerifyOptions<T>;
   /** Path to redirect to when the license is invalid or expired (e.g. `"/license-status"`). */
   redirectTo?: string;
   /** Protected application content rendered only when the license is valid. */
   children?: ReactNode;
-  /** Periodic recheck interval in milliseconds (overrides `options.interval`). @default 1000 */
+  /** Periodic recheck interval in **seconds** (overrides `options.interval`). @default 1 */
   checkInterval?: number;
   /** Callback invoked when license status changes or a renewed license is applied. */
   onStatusChange?: (
@@ -193,19 +216,23 @@ export interface LicenseGuardProps<T extends LicenseData = LicenseData> {
  * Browser-safe error class thrown on configuration, key, or verification-infrastructure failures.
  */
 export declare class BrowserLicenseError extends Error {
-  readonly code: LicenseErrorCode | 'LICENSE_CRYPTO_UNAVAILABLE' | 'LICENSE_VERIFICATION_UNAVAILABLE' | string;
+  readonly code:
+    | LicenseErrorCode
+    | 'LICENSE_CRYPTO_UNAVAILABLE'
+    | 'LICENSE_VERIFICATION_UNAVAILABLE'
+    | string;
   readonly details?: Record<string, unknown>;
   constructor(message: string, code?: string, details?: Record<string, unknown>);
 }
 
 /**
  * Browser-safe asynchronous license watcher using Web Crypto / fetch,
- * polling + direct expiration timeout, and AbortController cleanup.
+ * polling (`interval` in seconds) + direct expiration timeout, and AbortController cleanup.
  */
 export declare class BrowserLicenseWatcher<T extends LicenseData = LicenseData> {
   constructor(
     key: string,
-    options: BrowserWatchOptions<T>,
+    options?: BrowserWatchOptions<T> | ((status: LicenseResult<T>, watcher: BrowserLicenseWatcher<T>) => void | Promise<void>),
     callback?: (status: LicenseResult<T>, watcher: BrowserLicenseWatcher<T>) => void | Promise<void>
   );
 
@@ -218,7 +245,10 @@ export declare class BrowserLicenseWatcher<T extends LicenseData = LicenseData> 
   readonly lastCheckFailed: boolean;
   readonly lastCheckSucceeded: boolean;
   readonly statusStale: boolean;
+  /** Configured polling interval in **seconds**. */
   readonly interval: number;
+  /** Configured polling interval converted to **milliseconds**. */
+  readonly intervalMs: number;
 
   getStatus(): LicenseResult<T> | null;
   getLastValidStatus(): LicenseResult<T> | null;
@@ -234,21 +264,34 @@ export declare class BrowserLicenseWatcher<T extends LicenseData = LicenseData> 
 }
 
 /**
+ * Configures browser-safe default public verification keys for `@okennyd/kisense/react`.
+ * Rejects `privateKey`, `secret`, and `encryptionKey`.
+ */
+export declare function configure<T extends LicenseData = LicenseData>(
+  config: BrowserLicenseConfig<T>
+): void;
+
+/**
+ * Clears browser-level default configuration set via {@link configure}.
+ */
+export declare function resetConfiguration(): void;
+
+/**
  * Verifies a v2 Ed25519 numeric license key in browser environments using Web Crypto API
  * (or optional server-side verification via `verifier` / `verifyUrl`).
  */
 export declare function verifyBrowser<T extends LicenseData = LicenseData>(
   key: string,
-  options: BrowserVerifyOptions<T>,
+  options?: BrowserVerifyOptions<T>,
   signal?: AbortSignal
 ): Promise<LicenseResult<T>>;
 
 /**
- * Creates and starts a browser-safe {@link BrowserLicenseWatcher}.
+ * Creates and starts a browser-safe {@link BrowserLicenseWatcher} (`interval` in seconds).
  */
 export declare function watchBrowser<T extends LicenseData = LicenseData>(
   key: string,
-  options: BrowserWatchOptions<T>,
+  options?: BrowserWatchOptions<T> | ((status: LicenseResult<T>, watcher: BrowserLicenseWatcher<T>) => void | Promise<void>),
   callback?: (status: LicenseResult<T>, watcher: BrowserLicenseWatcher<T>) => void | Promise<void>
 ): BrowserLicenseWatcher<T>;
 
@@ -272,16 +315,17 @@ export declare function parseNumericLicenseBrowser(
  *
  * @example
  * ```tsx
+ * import { useLicense } from '@okennyd/kisense/react';
+ *
  * const { valid, expired, status, error, recheck } = useLicense(licenseKey, {
  *   publicKey,
- *   product: 'vensale',
- *   checkInterval: 30_000,
+ *   checkInterval: 30,
  * });
  * ```
  */
 export declare function useLicense<T extends LicenseData = LicenseData>(
   license: string,
-  options: UseLicenseOptions<T>
+  options?: UseLicenseOptions<T>
 ): UseLicenseResult<T>;
 
 /**
@@ -291,9 +335,12 @@ export declare function useLicense<T extends LicenseData = LicenseData>(
  *
  * @example
  * ```tsx
+ * import { LicenseGuard } from '@okennyd/kisense/react';
+ *
  * <LicenseGuard
  *   license={licenseKey}
- *   options={{ publicKey, product: 'vensale' }}
+ *   options={{ publicKey }}
+ *   checkInterval={30}
  *   redirectTo="/license-status"
  * >
  *   <Dashboard />
@@ -304,7 +351,9 @@ export declare function LicenseGuard<T extends LicenseData = LicenseData>(
   props: LicenseGuardProps<T>
 ): ReactNode;
 
-declare const kitLicenseReact: {
+declare const kisenseReact: {
+  readonly configure: typeof configure;
+  readonly resetConfiguration: typeof resetConfiguration;
   readonly LicenseGuard: typeof LicenseGuard;
   readonly useLicense: typeof useLicense;
   readonly verifyBrowser: typeof verifyBrowser;
@@ -315,4 +364,4 @@ declare const kitLicenseReact: {
   readonly parseNumericLicenseBrowser: typeof parseNumericLicenseBrowser;
 };
 
-export default kitLicenseReact;
+export default kisenseReact;

@@ -8,6 +8,8 @@ import watchPkg from './browser-watch.js';
 const { createReactIntegration } = integrationPkg;
 export const {
   BrowserLicenseError,
+  configure,
+  resetConfiguration,
   verifyBrowser,
   importEd25519PublicKey,
   parseNumericLicenseBrowser,
@@ -18,9 +20,11 @@ const { LicenseGuard, useLicense } = createReactIntegration(React);
 
 export { LicenseGuard, useLicense };
 
-const kitLicenseReact = {
+const kisenseReact = {
   LicenseGuard,
   useLicense,
+  configure,
+  resetConfiguration,
   verifyBrowser,
   watchBrowser,
   BrowserLicenseWatcher,
@@ -29,4 +33,4 @@ const kitLicenseReact = {
   parseNumericLicenseBrowser,
 };
 
-export default kitLicenseReact;
+export default kisenseReact;

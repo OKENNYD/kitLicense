@@ -5,7 +5,8 @@ import type { WatchOptions } from './options.js';
 
 /**
  * Sync or async callback invoked on initial verification and whenever the
- * monitored license's status changes (`'valid'`, `'expired'`, or `'invalid'`).
+ * monitored license's status changes (`'valid'`, `'expired'`, or `'invalid'`)
+ * or is renewed.
  */
 export type LicenseCallback<T extends LicenseData = LicenseData> = (
   status: LicenseResult<T>,
@@ -17,14 +18,18 @@ export type WatchCallback<T extends LicenseData = LicenseData> = LicenseCallback
 
 /**
  * Periodically monitors a numeric license key's validity, expiration (using both
- * a configurable polling interval and a direct expiration deadline timer), and
- * runtime clock integrity.
+ * a configurable polling interval in seconds and a direct expiration deadline timer),
+ * and runtime clock integrity.
  *
  * Safely isolates synchronous throws and rejected Promises from callbacks and
  * event listeners, preventing unhandled errors from crashing the host process.
  */
 export declare class LicenseWatcher<T extends LicenseData = LicenseData> extends EventEmitter {
-  constructor(key: string, options: WatchOptions, callback?: LicenseCallback<T>);
+  constructor(
+    key: string,
+    options?: WatchOptions | LicenseCallback<T>,
+    callback?: LicenseCallback<T>
+  );
 
   /** Whether periodic monitoring and expiration timers are currently active. */
   readonly isRunning: boolean;
@@ -62,8 +67,11 @@ export declare class LicenseWatcher<T extends LicenseData = LicenseData> extends
    */
   readonly statusStale: boolean;
 
-  /** Configured polling interval in milliseconds. */
+  /** Configured polling interval in **seconds**. */
   readonly interval: number;
+
+  /** Configured polling interval converted to **milliseconds**. */
+  readonly intervalMs: number;
 
   /**
    * Returns the most recent license verification result, or `null` before the first check.
@@ -146,51 +154,71 @@ export declare class LicenseWatcher<T extends LicenseData = LicenseData> extends
 export type Watcher<T extends LicenseData = LicenseData> = LicenseWatcher<T>;
 
 /**
- * Creates and starts a {@link LicenseWatcher} that validates a license immediately,
- * schedules a direct expiration deadline timer, and periodically rechecks validity.
- *
- * Use event listeners (`watcher.on('expired', ...)`, `watcher.on('invalid', ...)`,
- * `watcher.on('valid', ...)`, `watcher.on('change', ...)`, `watcher.on('error', ...)`).
+ * Creates and starts a {@link LicenseWatcher} using configured default keys.
  *
  * @typeParam T - Expected shape of the embedded license payload object.
  * @param key - Numeric license key to monitor.
- * @param options - Watcher and verification options (`publicKey`/`publicKeys`, `interval`, etc.).
+ */
+export declare function watch<T extends LicenseData = LicenseData>(
+  key: string
+): LicenseWatcher<T>;
+
+/**
+ * Creates and starts a {@link LicenseWatcher} using configured default keys and a callback.
+ *
+ * @typeParam T - Expected shape of the embedded license payload object.
+ * @param key - Numeric license key to monitor.
+ * @param callback - Sync or async callback invoked on initial verification, status changes, and renewals.
+ */
+export declare function watch<T extends LicenseData = LicenseData>(
+  key: string,
+  callback: LicenseCallback<T>
+): LicenseWatcher<T>;
+
+/**
+ * Creates and starts a {@link LicenseWatcher} that validates a license immediately,
+ * schedules a direct expiration deadline timer, and periodically rechecks validity.
+ *
+ * `options.interval` is specified in **seconds** (e.g. `{ interval: 30 }` for every 30 seconds).
+ *
+ * @typeParam T - Expected shape of the embedded license payload object.
+ * @param key - Numeric license key to monitor.
+ * @param options - Watcher and verification options (`interval` in seconds, `publicKey`, etc.).
  * @returns A controllable {@link LicenseWatcher} instance.
- * @throws {LicenseValidationError} For invalid options or static `now` values.
- * @throws {LicenseKeyError} For invalid key material or private key passed as `publicKey`.
  *
  * @example
  * ```js
- * const watcher = watch(key, { publicKey, product: 'acme-studio', interval: 30_000 });
- * watcher.on('expired', (status) => console.log('License expired at', status.expiry));
+ * const watcher = watch(key, { interval: 30 });
+ * watcher.on('valid', (status) => console.log('Active:', status.licenseId));
+ * watcher.on('renewed', (status) => console.log('Renewed:', status.expiry));
+ * watcher.on('expired', (status) => console.log('Expired at:', status.expiry));
  * watcher.on('error', (err) => console.error('Watcher error:', err));
  * ```
  */
 export declare function watch<T extends LicenseData = LicenseData>(
   key: string,
-  options: WatchOptions
+  options?: WatchOptions
 ): LicenseWatcher<T>;
 
 /**
- * Creates and starts a {@link LicenseWatcher} with a sync or async status-change callback.
+ * Creates and starts a {@link LicenseWatcher} with options (`interval` in seconds)
+ * and a sync or async status-change callback.
  *
  * @typeParam T - Expected shape of the embedded license payload object.
  * @param key - Numeric license key to monitor.
- * @param options - Watcher and verification options.
- * @param callback - Sync or async callback invoked on initial verification and status changes.
+ * @param options - Watcher and verification options (`interval` in seconds, `publicKey`, etc.).
+ * @param callback - Sync or async callback invoked on initial verification, status changes, and renewals.
  * @returns A controllable {@link LicenseWatcher} instance.
- * @throws {LicenseValidationError} For invalid options, static `now` values, or non-function callback.
- * @throws {LicenseKeyError} For invalid key material or private key passed as `publicKey`.
  *
  * @example
  * ```js
- * const watcher = watch(key, { publicKey, interval: 5000 }, async (status) => {
- *   await saveLicenseStatus(status);
+ * const watcher = watch(key, { interval: 30 }, async (status, w) => {
+ *   await persistLicenseState(status);
  * });
  * ```
  */
 export declare function watch<T extends LicenseData = LicenseData>(
   key: string,
-  options: WatchOptions,
+  options: WatchOptions | undefined,
   callback: LicenseCallback<T>
 ): LicenseWatcher<T>;

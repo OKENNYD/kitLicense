@@ -1,6 +1,7 @@
 'use strict';
 
 const { watchBrowser } = require('./browser-watch');
+const { getBrowserDefaultConfig } = require('./browser-verify');
 
 // Assign stable numeric IDs to non-serializable objects/functions (CryptoKey, Uint8Array, callbacks)
 const objectIdMap = new WeakMap();
@@ -46,22 +47,24 @@ function stableValueToken(value) {
  * @returns {string}
  */
 function buildOptionsFingerprint(options, checkInterval) {
-  if (!options || typeof options !== 'object') {
-    return `invalid:${String(options)}:${String(checkInterval)}`;
+  const defaultCfg = getBrowserDefaultConfig();
+  const base = options === undefined ? {} : options;
+  if (!base || typeof base !== 'object') {
+    return `invalid:${String(base)}:${String(checkInterval)}`;
   }
 
   const effectiveInterval =
-    checkInterval !== undefined && checkInterval !== null ? checkInterval : options.interval;
+    checkInterval !== undefined && checkInterval !== null ? checkInterval : base.interval;
 
   const relevant = {};
-  for (const key of Object.keys(options)) {
+  for (const key of Object.keys(base)) {
     if (key === 'onError' || key === 'onStatusChange' || key === 'onRenewed' || key === 'interval') {
       continue;
     }
-    relevant[key] = options[key];
+    relevant[key] = base[key];
   }
 
-  return `${stableValueToken(relevant)}|interval:${String(effectiveInterval)}`;
+  return `${stableValueToken(defaultCfg)}|${stableValueToken(relevant)}|interval:${String(effectiveInterval)}`;
 }
 
 /**
@@ -394,9 +397,9 @@ function createReactIntegration(React) {
     } = props;
 
     const mergedOptions =
-      options && typeof options === 'object'
+      options === undefined || (options && typeof options === 'object')
         ? {
-            ...options,
+            ...(options || {}),
             ...(checkInterval !== undefined ? { checkInterval } : {}),
             ...(onStatusChange !== undefined ? { onStatusChange } : {}),
             ...(onRenewed !== undefined ? { onRenewed } : {}),

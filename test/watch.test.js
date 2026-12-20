@@ -20,11 +20,11 @@ describe('watch()', () => {
   const secret = 'watcher-secret-key';
 
   it('validates v2 license immediately and avoids duplicate notifications', async () => {
-    const key = generate({ plan: 'pro' }, { privateKey, product: 'app', expiry: '2029-01-01T00:00:00Z' });
+    const key = generate({ product: 'app', plan: 'pro' }, { privateKey, expiry: '2029-01-01T00:00:00Z' });
     const callbackStatuses = [];
     const validEvents = [];
 
-    const watcher = watch(key, { publicKey, product: 'app', interval: 25 }, (status) => {
+    const watcher = watch(key, { publicKey, interval: 0.025 }, (status) => {
       callbackStatuses.push(status);
     });
 
@@ -68,7 +68,7 @@ describe('watch()', () => {
 
     const watcher = watch(
       key,
-      { publicKey, interval: 20, now: () => fakeNow },
+      { publicKey, interval: 0.02, now: () => fakeNow },
       (status) => transitions.push(status.status)
     );
     watcher.on('change', (next, prev) =>
@@ -110,7 +110,7 @@ describe('watch()', () => {
     const invalidEvents = [];
     const watcher = watch(key, {
       publicKey,
-      interval: 20,
+      interval: 0.02,
       clockToleranceMs: 5000,
       now: () => fakeNow,
     });
@@ -133,7 +133,7 @@ describe('watch()', () => {
     const key = generate({ ok: true }, { privateKey });
     const errors = [];
 
-    const watcher = watch(key, { publicKey, interval: 50, autoStart: false }, async () => {
+    const watcher = watch(key, { publicKey, interval: 0.05, autoStart: false }, async () => {
       await delay(10);
       throw new Error('Async callback failure');
     });
@@ -158,7 +158,7 @@ describe('watch()', () => {
       key,
       {
         publicKey,
-        interval: 20,
+        interval: 0.02,
         onError: (err) => capturedOnError.push(err),
         now: () => {
           throw new Error('Clock unavailable');
@@ -179,7 +179,7 @@ describe('watch()', () => {
 
     const watcher = watch(key, {
       publicKey,
-      interval: 40,
+      interval: 0.04,
       autoStart: false,
       now: () => {
         checkCount += 1;
@@ -211,7 +211,7 @@ describe('watch()', () => {
 
   it('continues supporting legacy v1 licenses in watch()', async () => {
     const v1Key = generate({ legacy: true }, { secret, expiry: '2029-01-01T00:00:00Z' });
-    const watcher = watch(v1Key, { secret, interval: 50 });
+    const watcher = watch(v1Key, { secret, interval: 0.05 });
     assert.equal(watcher.status.valid, true);
     assert.equal(watcher.status.version, 1);
     watcher.destroy();
@@ -223,7 +223,7 @@ describe('watch()', () => {
 
     const expiredEvents = [];
     // Polling interval is 60 seconds, yet direct expiry timer must fire in ~70ms!
-    const watcher = watch(key, { publicKey, interval: 60_000 });
+    const watcher = watch(key, { publicKey, interval: 60 });
     watcher.on('expired', (status) => expiredEvents.push(status));
 
     assert.equal(watcher.status.valid, true);
@@ -242,7 +242,7 @@ describe('watch()', () => {
     const errors = [];
     let secondListenerRan = false;
 
-    const watcher = watch(key, { publicKey, interval: 50, autoStart: false });
+    const watcher = watch(key, { publicKey, interval: 0.05, autoStart: false });
     watcher.on('error', (err) => errors.push(err));
     watcher.on('valid', () => {
       throw new Error('Sync listener boom');
@@ -270,7 +270,7 @@ describe('watch()', () => {
 
     const watcher = watch(key, {
       publicKey,
-      interval: 50,
+      interval: 0.05,
       autoStart: false,
       now: () => {
         if (failClock) throw new Error('Clock RPC timeout');
@@ -295,7 +295,7 @@ describe('watch()', () => {
 
   it('supports repeated stop() calls and unref()/ref() timer controls safely', () => {
     const key = generate({ ok: true }, { privateKey, expiry: Date.now() + 60_000 });
-    const watcher = watch(key, { publicKey, interval: 5000, unref: true });
+    const watcher = watch(key, { publicKey, interval: 5, unref: true });
     assert.equal(watcher.isRunning, true);
     watcher.ref().unref();
     watcher.stop().stop().stop();
@@ -303,14 +303,20 @@ describe('watch()', () => {
     watcher.destroy();
   });
 
-  it('defaults interval to 1000ms and validates watcher options including static clocks and updateKey()', () => {
+  it('defaults interval to 1 second (1000ms) and validates watcher options including static clocks and updateKey()', () => {
     const key = generate({ ok: true }, { privateKey });
     const watcher = watch(key, { publicKey, autoStart: false });
-    assert.equal(watcher.interval, 1000);
+    assert.equal(watcher.interval, 1);
+    assert.equal(watcher.intervalMs, 1000);
     assert.throws(() => watcher.updateKey(''), LicenseValidationError);
     assert.throws(() => watcher.updateKey(null), LicenseValidationError);
     assert.throws(() => watcher.updateKey(12345), LicenseValidationError);
     watcher.destroy();
+
+    const watcher30 = watch(key, { publicKey, interval: 30, autoStart: false });
+    assert.equal(watcher30.interval, 30);
+    assert.equal(watcher30.intervalMs, 30000);
+    watcher30.destroy();
 
     // Reject static Date / timestamp for watcher `now`
     assert.throws(() => watch(key, { publicKey, now: new Date() }), LicenseValidationError);

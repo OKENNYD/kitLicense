@@ -3,6 +3,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const { generate, generateKeyPair } = require('../../src');
+const { configure, resetConfiguration } = require('../../react/browser-verify');
 const {
   createReactIntegration,
   normalizePathname,
@@ -175,7 +176,7 @@ function createTestHarness({ strictMode = false } = {}) {
   };
 }
 
-describe('kit-license/react LicenseGuard & useLicense', () => {
+describe('@okennyd/kisense/react LicenseGuard & useLicense', () => {
   const { publicKey, privateKey } = generateKeyPair();
 
   it('normalizes pathnames and option fingerprints accurately', () => {
@@ -185,9 +186,9 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
     assert.equal(normalizePathname('/'), '/');
 
     // Inline object literals with same values produce identical fingerprints
-    const fp1 = buildOptionsFingerprint({ publicKey, product: 'vensale', requiredFeatures: ['a'] }, 5000);
-    const fp2 = buildOptionsFingerprint({ product: 'vensale', requiredFeatures: ['a'], publicKey }, 5000);
-    const fp3 = buildOptionsFingerprint({ publicKey, product: 'other', requiredFeatures: ['a'] }, 5000);
+    const fp1 = buildOptionsFingerprint({ publicKey, licenseId: 'lic-1', revokedLicenseIds: ['a'] }, 5);
+    const fp2 = buildOptionsFingerprint({ licenseId: 'lic-1', revokedLicenseIds: ['a'], publicKey }, 5);
+    const fp3 = buildOptionsFingerprint({ publicKey, licenseId: 'lic-2', revokedLicenseIds: ['a'] }, 5);
     assert.equal(fp1, fp2);
     assert.notEqual(fp1, fp3);
   });
@@ -195,7 +196,7 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
   it('renders fallback while verifying, then renders children when valid, and cleans up on unmount', async () => {
     const harness = createTestHarness();
     const { LicenseGuard } = createReactIntegration(harness.mockReact);
-    const key = generate({ seats: 10 }, { privateKey, product: 'vensale', expiry: '2029-01-01T00:00:00Z' });
+    const key = generate({ product: 'vensale', seats: 10 }, { privateKey, expiry: '2029-01-01T00:00:00Z' });
 
     const redirects = [];
     const statuses = [];
@@ -203,9 +204,9 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
     // Initial synchronous render shows fallback (never flashes protected children!)
     const initial = harness.mount(LicenseGuard, {
       license: key,
-      options: { publicKey, product: 'vensale' },
+      options: { publicKey },
       redirectTo: '/license-status',
-      checkInterval: 1000,
+      checkInterval: 1,
       fallback: 'LOADING',
       navigate: (to) => redirects.push(to),
       getCurrentPath: () => '/dashboard',
@@ -223,17 +224,39 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
     harness.unmount();
   });
 
+  it('supports omitted options in LicenseGuard when browser configure({ publicKey }) is set', async () => {
+    const harness = createTestHarness();
+    const { LicenseGuard } = createReactIntegration(harness.mockReact);
+    const key = generate({ product: 'vensale' }, { privateKey, expiry: '2029-01-01T00:00:00Z' });
+
+    configure({ publicKey });
+    try {
+      harness.mount(LicenseGuard, {
+        license: key,
+        redirectTo: '/license-status',
+        checkInterval: 30,
+        fallback: 'LOADING',
+        children: 'CONFIGURED_PROTECTED',
+      });
+      await delay(40);
+      assert.deepEqual(harness.output.children, ['CONFIGURED_PROTECTED']);
+    } finally {
+      harness.unmount();
+      resetConfiguration();
+    }
+  });
+
   it('automatically redirects when license expires at runtime and restores access when renewed', async () => {
     const harness = createTestHarness();
     const { LicenseGuard } = createReactIntegration(harness.mockReact);
 
     const expiringKey = generate(
-      { plan: 'trial' },
-      { privateKey, licenseId: 'exp-live-1', product: 'vensale', expiry: Date.now() + 70 }
+      { product: 'vensale', plan: 'trial' },
+      { privateKey, licenseId: 'exp-live-1', expiry: Date.now() + 70 }
     );
     const renewedKey = generate(
-      { plan: 'pro' },
-      { privateKey, licenseId: 'pro-live-2', product: 'vensale', expiry: Date.now() + 60_000 }
+      { product: 'vensale', plan: 'pro' },
+      { privateKey, licenseId: 'pro-live-2', expiry: Date.now() + 60_000 }
     );
 
     const redirects = [];
@@ -242,9 +265,9 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
 
     const baseProps = {
       license: expiringKey,
-      options: { publicKey, product: 'vensale' },
+      options: { publicKey },
       redirectTo: '/license-status',
-      checkInterval: 60_000, // Direct expiry timer triggers without waiting 60s
+      checkInterval: 60, // 60 seconds; direct expiry timer triggers without waiting 60s
       navigate: (to, st) => {
         redirects.push({ to, status: st.status });
         currentPath = to;
@@ -282,7 +305,7 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
 
     harness.mount(LicenseGuard, {
       license: '1234-5678-9012-3456',
-      options: { publicKey, product: 'vensale' },
+      options: { publicKey },
       redirectTo: '/license-status',
       navigate: (to) => redirects.push(to),
       getCurrentPath: () => '/license-status/?reason=invalid',
@@ -301,7 +324,7 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
     let verifyCalls = 0;
     const redirects = [];
 
-    const key = generate({ ok: true }, { privateKey, product: 'vensale' });
+    const key = generate({ ok: true, product: 'vensale' }, { privateKey });
     harness.mount(LicenseGuard, {
       license: key,
       options: {
@@ -326,7 +349,7 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
         },
       },
       redirectTo: '/license-status',
-      checkInterval: 5000,
+      checkInterval: 5,
       navigate: (to) => redirects.push(to),
       getCurrentPath: () => '/app',
       children: 'PROTECTED',
@@ -354,7 +377,7 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
         },
       },
       redirectTo: '/license-status',
-      checkInterval: 5000,
+      checkInterval: 5,
       navigate: (to) => redirects.push(to),
       getCurrentPath: () => '/dashboard',
       onError: (err) => errors.push(err.message),
@@ -374,23 +397,23 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
   it('re-verifies when options change and renders fallback safely during SSR (no window)', async () => {
     const harness = createTestHarness();
     const { LicenseGuard } = createReactIntegration(harness.mockReact);
-    const key = generate({ ok: true }, { privateKey, product: 'vensale' });
+    const key = generate({ ok: true, product: 'vensale' }, { privateKey, licenseId: 'ssr-lic-1' });
 
     // SSR render without window: safely returns fallback and never throws
     const ssrOut = harness.renderToString(LicenseGuard, {
       license: key,
-      options: { publicKey, product: 'vensale' },
+      options: { publicKey, licenseId: 'ssr-lic-1' },
       redirectTo: '/license-status',
       fallback: 'SSR_FALLBACK',
       children: 'PROTECTED',
     });
     assert.equal(ssrOut, 'SSR_FALLBACK');
 
-    // Client mount with matching product -> valid
+    // Client mount with matching licenseId -> valid
     const redirects = [];
     harness.mount(LicenseGuard, {
       license: key,
-      options: { publicKey, product: 'vensale' },
+      options: { publicKey, licenseId: 'ssr-lic-1' },
       redirectTo: '/license-status',
       navigate: (to) => redirects.push(to),
       getCurrentPath: () => '/dashboard',
@@ -399,10 +422,10 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
     await delay(40);
     assert.deepEqual(harness.output.children, ['PROTECTED']);
 
-    // Update options.product to mismatched product -> immediately re-verifies and redirects!
+    // Update options.licenseId to mismatched value -> immediately re-verifies and redirects!
     harness.update({
       license: key,
-      options: { publicKey, product: 'different-product' },
+      options: { publicKey, licenseId: 'different-license-id' },
       redirectTo: '/license-status',
       navigate: (to) => redirects.push(to),
       getCurrentPath: () => '/dashboard',
@@ -423,7 +446,7 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
       // 1. Custom inline status UI via invalidFallback without redirectTo (malformed key -> LICENSE_FORMAT_ERROR)
       harness.mount(LicenseGuard, {
         license: '1234-5678-9012-3456',
-        options: { publicKey, product: 'vensale' },
+        options: { publicKey },
         invalidFallback: (st) => `INLINE_BLOCKED:${st.status}:${st.errorCode}`,
         children: 'PROTECTED',
       });
@@ -431,13 +454,13 @@ describe('kit-license/react LicenseGuard & useLicense', () => {
       assert.equal(harness.output, 'INLINE_BLOCKED:invalid:LICENSE_FORMAT_ERROR');
 
       // 2. Replace with valid license v1, then renew valid -> valid v2 to trigger onRenewed
-      const key1 = generate({ plan: 'pro' }, { privateKey, licenseId: 'ren-1', product: 'vensale' });
-      const key2 = generate({ plan: 'enterprise' }, { privateKey, licenseId: 'ren-2', product: 'vensale' });
+      const key1 = generate({ product: 'vensale', plan: 'pro' }, { privateKey, licenseId: 'ren-1' });
+      const key2 = generate({ product: 'vensale', plan: 'enterprise' }, { privateKey, licenseId: 'ren-2' });
       const renewedPairs = [];
 
       const props1 = {
         license: key1,
-        options: { publicKey, product: 'vensale' },
+        options: { publicKey },
         onRenewed: (next, prev) => renewedPairs.push({ next: next.licenseId, prev: prev.licenseId }),
         invalidFallback: (st) => `INLINE_BLOCKED:${st.status}`,
         children: 'PROTECTED',

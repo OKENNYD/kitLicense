@@ -8,15 +8,21 @@ import type {
   GenerateOptions,
   GenerateV2Options,
   KeyFormat,
+  LicenseConfig,
   LicenseVersion,
   VerifyOptions,
+  WatchOptions,
 } from './options.js';
+import type { LicenseCallback, LicenseWatcher } from './watcher.js';
 
 /**
  * Plain JSON-compatible object embedded inside a license payload.
  *
- * Note: JSON serialization converts nested `Date` values to ISO strings, omits
- * `undefined` and function properties, and rejects circular references and `BigInt`.
+ * Place all application-specific information here (`product`, `customer`, `plan`,
+ * `features`, `machineId`, `seats`, `region`, `limits`, etc.).
+ *
+ * Nested objects are validated recursively: circular references, `BigInt`,
+ * functions, symbols, and custom class instances are rejected.
  */
 export interface LicenseData {
   [key: string]: unknown;
@@ -31,25 +37,26 @@ export type LicenseStatusType = 'valid' | 'expired' | 'invalid';
 export type LicenseStatus = LicenseStatusType;
 
 /**
- * Signed metadata embedded in v2 Ed25519 licenses.
+ * Signed envelope header metadata (preserved for key rotation and backward
+ * compatibility with pre-existing v2 envelopes).
  */
 export interface LicenseMetadata {
-  /** Bound product identifier, or `null` if unspecified. */
+  /** Legacy header product identifier, or `null` if unspecified. */
   product: string | null;
-  /** Customer or organization identifier, or `null` if unspecified. */
+  /** Legacy header customer identifier, or `null` if unspecified. */
   customer: string | null;
-  /** Subscription/license tier name, or `null` if unspecified. */
+  /** Legacy header plan name, or `null` if unspecified. */
   plan: string | null;
-  /** List of enabled feature permissions. */
+  /** Legacy header feature list. */
   features: string[];
   /** Signing key ID used for key rotation, or `null` if unspecified. */
   keyId: string | null;
-  /** Bound machine/device identifier, or `null` if unspecified. */
+  /** Legacy header machine/device identifier, or `null` if unspecified. */
   machineId: string | null;
 }
 
 /**
- * Verification result when a license is authentic, passes all metadata/clock
+ * Verification result when a license is authentic, passes clock and revocation
  * checks, and has not expired.
  */
 export interface ValidLicenseResult<T extends LicenseData = LicenseData> {
@@ -71,11 +78,11 @@ export interface ValidLicenseResult<T extends LicenseData = LicenseData> {
   readonly expiresAt: number | null;
   /** Remaining milliseconds until expiration, or `null` for perpetual licenses. */
   readonly remainingMs: number | null;
-  /** Signed metadata (`v2`), or `null` (`v1`). */
+  /** Signed envelope metadata (`v2`), or `null` (`v1`). */
   readonly metadata: LicenseMetadata | null;
   /**
-   * Decrypted/recovered payload object, or `null` when verifying an encrypted v2
-   * license with only `publicKey` (without `encryptionKey`).
+   * Decrypted/recovered application payload object, or `null` when verifying an
+   * encrypted v2 license with only `publicKey` (without `encryptionKey`).
    */
   readonly data: T | null;
   readonly reason: null;
@@ -83,7 +90,7 @@ export interface ValidLicenseResult<T extends LicenseData = LicenseData> {
 }
 
 /**
- * Verification result when a license is authentic and passes metadata/clock
+ * Verification result when a license is authentic and passes clock/revocation
  * checks, but its expiration timestamp has been reached or passed.
  */
 export interface ExpiredLicenseResult<T extends LicenseData = LicenseData> {
@@ -106,7 +113,7 @@ export interface ExpiredLicenseResult<T extends LicenseData = LicenseData> {
 
 /**
  * Verification result when a license fails format, signature, decryption,
- * version, metadata, revocation, or clock-rollback validation.
+ * version, revocation, or clock-rollback validation.
  */
 export interface InvalidLicenseResult {
   readonly valid: false;
@@ -151,6 +158,84 @@ export interface Ed25519KeyPair<F extends KeyFormat = 'pem'> {
   /** Cryptographic algorithm identifier. */
   algorithm: 'ed25519';
 }
+
+/**
+ * Isolated license SDK instance returned by {@link createLicenseClient}.
+ *
+ * Keeps default cryptographic keys and settings strictly scoped to this instance
+ * so configuration never leaks across independent applications or tenants.
+ */
+export interface LicenseClient {
+  /** Replace this client instance's default configuration. */
+  configure(config: LicenseConfig): void;
+  /** Clear this client instance's default configuration. */
+  resetConfiguration(): void;
+  /** Generate a license using this client's configured keys (explicit options override). */
+  generate<T extends LicenseData>(data: T, options?: GenerateOptions): string;
+  /** Asynchronously generate a license using this client's configured keys. */
+  generateAsync<T extends LicenseData>(data: T, options?: GenerateOptions): Promise<string>;
+  /** Verify a license using this client's configured keys (explicit options override). */
+  verify<T extends LicenseData = LicenseData>(key: string, options?: VerifyOptions): LicenseResult<T>;
+  /** Asynchronously verify a license using this client's configured keys. */
+  verifyAsync<T extends LicenseData = LicenseData>(
+    key: string,
+    options?: VerifyOptions
+  ): Promise<LicenseResult<T>>;
+  /** Recover license payload data using this client's configured keys. */
+  dcrypt<T extends LicenseData = LicenseData>(key: string, options?: DcryptOptions): T;
+  /** Asynchronously recover license payload data using this client's configured keys. */
+  dcryptAsync<T extends LicenseData = LicenseData>(key: string, options?: DcryptOptions): Promise<T>;
+  /** Monitor a license using this client's configured keys (`interval` in seconds). */
+  watch<T extends LicenseData = LicenseData>(
+    key: string,
+    options?: WatchOptions | LicenseCallback<T>,
+    callback?: LicenseCallback<T>
+  ): LicenseWatcher<T>;
+}
+
+/**
+ * Configures default cryptographic keys and settings for `@okennyd/kisense`.
+ *
+ * Explicit options passed directly to `generate()`, `verify()`, `dcrypt()`, or `watch()`
+ * always override configured defaults. Configuration is validated immediately.
+ *
+ * For multi-tenant or isolated instances, prefer {@link createLicenseClient}.
+ *
+ * @param config - Default cryptographic keys and settings.
+ * @throws {LicenseValidationError} If `config` is empty, contains unsupported fields, or has invalid settings.
+ * @throws {LicenseKeyError} If key material is invalid or `privateKey` is configured in a browser context.
+ *
+ * @example
+ * ```js
+ * const license = require('@okennyd/kisense');
+ * license.configure({ publicKey, encryptionKey });
+ *
+ * const status = license.verify(key);
+ * const payload = license.dcrypt(key);
+ * const watcher = license.watch(key, { interval: 30 }, (s) => console.log(s.status));
+ * ```
+ */
+export declare function configure(config: LicenseConfig): void;
+
+/**
+ * Clears all module-level default keys and settings previously set by {@link configure}.
+ */
+export declare function resetConfiguration(): void;
+
+/**
+ * Creates an isolated, instance-scoped license client bound strictly to its own configuration.
+ * Prevents default configuration from leaking between independent application instances or tenants.
+ *
+ * @param config - Validated default configuration for this client instance.
+ * @returns An isolated {@link LicenseClient}.
+ *
+ * @example
+ * ```js
+ * const tenantA = createLicenseClient({ publicKey: publicKeyA });
+ * const tenantB = createLicenseClient({ publicKey: publicKeyB });
+ * ```
+ */
+export declare function createLicenseClient(config: LicenseConfig): LicenseClient;
 
 /**
  * Generates a fresh Ed25519 signing/verification key pair for v2 licenses.
@@ -201,27 +286,30 @@ export declare function generateEncryptionKey(): Buffer;
 /**
  * Generates a formatted four-digit numeric software license key (v2 Ed25519 signed).
  *
- * Embeds a unique `licenseId`, `issuedAt`, optional `expiry`, optional signed metadata
- * (`product`, `customer`, `plan`, `features`, `machineId`, `keyId`), and optional
- * AES-256-GCM confidential payload encryption without ever truncating signed data.
+ * Pass all application-specific metadata (`product`, `customer`, `plan`, `features`,
+ * `machineId`, `seats`, `region`, `limits`, etc.) inside `data`, and pass cryptographic
+ * and generation settings inside `options`.
  *
  * @typeParam T - Shape of the plain JSON-compatible payload object.
- * @param data - Plain object containing the license payload.
- * @param options - v2 signing and metadata configuration (requires `privateKey`).
+ * @param data - Plain object containing application-specific license data.
+ * @param options - Cryptographic and generation configuration (optional when `privateKey` is configured).
  * @returns A canonical hyphen-separated four-digit numeric license key (`XXXX-XXXX-...`).
- * @throws {LicenseValidationError} For non-plain objects, invalid dates, or oversized payloads.
- * @throws {LicenseKeyError} For invalid or weak cryptographic keys.
+ * @throws {LicenseValidationError} For non-plain objects, misplaced application fields in `options`, invalid dates, or oversized payloads.
+ * @throws {LicenseKeyError} For invalid or missing cryptographic keys.
  * @throws {LicenseLengthError} When `strictLength: true` and the payload exceeds `length`.
  *
  * @example
  * ```js
  * const key = generate(
- *   { seats: 25, region: 'eu-west' },
  *   {
- *     privateKey,
  *     product: 'acme-studio',
+ *     customer: 'acme-corp',
  *     plan: 'enterprise',
  *     features: ['sso', 'audit'],
+ *     seats: 25,
+ *   },
+ *   {
+ *     privateKey,
  *     expiry: '2027-12-31T23:59:59Z',
  *   }
  * );
@@ -229,17 +317,13 @@ export declare function generateEncryptionKey(): Buffer;
  */
 export declare function generate<T extends LicenseData>(
   data: T,
-  options: GenerateV2Options
+  options?: GenerateV2Options
 ): string;
 
 /**
  * Generates a legacy v1 symmetric AES-256-GCM numeric license key.
  *
  * @deprecated Prefer v2 Ed25519-signed licenses by passing `options.privateKey`.
- * @typeParam T - Shape of the plain JSON-compatible payload object.
- * @param data - Plain object containing the license payload.
- * @param options - Legacy v1 symmetric options (`secret`).
- * @returns A canonical hyphen-separated four-digit numeric license key.
  */
 export declare function generate<T extends LicenseData>(
   data: T,
@@ -248,40 +332,28 @@ export declare function generate<T extends LicenseData>(
 
 /**
  * Generates a formatted four-digit numeric software license key.
- *
- * @typeParam T - Shape of the plain JSON-compatible payload object.
- * @param data - Plain object containing the license payload.
- * @param options - License generation options.
- * @returns A canonical hyphen-separated four-digit numeric license key.
  */
 export declare function generate<T extends LicenseData>(
   data: T,
-  options: GenerateOptions
+  options?: GenerateOptions
 ): string;
 
 /**
  * Verifies a numeric license key's format, digital signature (v2 Ed25519) or
- * authentication tag (legacy v1), metadata constraints, revocation status,
- * clock integrity, and expiration.
+ * authentication tag (legacy v1), revocation status, clock integrity, and expiration.
  *
- * Configuration errors (such as missing keys, invalid PEMs, private keys passed
- * as `publicKey`, or invalid `salt`) throw synchronously before cryptographic work.
- * License defects return `{ valid: false, status: 'invalid', errorCode, reason }`.
+ * `options` may be omitted when default verification keys have been configured via {@link configure}.
  *
- * @typeParam T - Expected shape of the embedded license payload object.
+ * @typeParam T - Expected shape of the embedded application payload object.
  * @param key - Hyphen-separated four-digit numeric license key.
- * @param options - Verification credentials (`publicKey`/`publicKeys` or legacy `secret`) and constraints.
+ * @param options - Optional verification credentials (`publicKey` / `publicKeys` or legacy `secret`).
  * @returns Structured {@link LicenseResult} discriminating `'valid'`, `'expired'`, and `'invalid'`.
- * @throws {LicenseValidationError} If configuration options are invalid.
- * @throws {LicenseKeyError} If provided key material is invalid or a private key is passed as `publicKey`.
+ * @throws {LicenseValidationError} If configuration options are invalid or contain misplaced application fields.
+ * @throws {LicenseKeyError} If provided/configured key material is missing, invalid, or a private key is passed as `publicKey`.
  *
  * @example
  * ```js
- * const result = verify(key, {
- *   publicKey,
- *   product: 'acme-studio',
- *   requiredFeatures: ['sso'],
- * });
+ * const result = verify(key, { publicKey });
  * if (result.valid) {
  *   console.log('Active license:', result.licenseId, result.data);
  * }
@@ -289,51 +361,50 @@ export declare function generate<T extends LicenseData>(
  */
 export declare function verify<T extends LicenseData = LicenseData>(
   key: string,
-  options: VerifyOptions
+  options?: VerifyOptions
 ): LicenseResult<T>;
 
 /**
- * Authenticates, optionally decrypts, and recovers the original JSON payload object
- * from a numeric license key.
+ * Authenticates, decrypts (when encrypted), and recovers the original JSON payload
+ * object from a numeric license key.
  *
- * - Signed-only v2 licenses require `publicKey` (or `publicKeys`).
- * - Signed + encrypted v2 licenses require both `publicKey` and `encryptionKey` (or `secret`).
+ * - Encrypted v2 licenses can be decrypted directly with `{ encryptionKey }` (and also
+ *   verify the Ed25519 signature automatically when `publicKey` is passed or configured).
+ * - Signed-only (unencrypted) v2 licenses require `publicKey` (or `publicKeys`).
  * - Legacy v1 licenses require `secret` (unless `allowLegacyV1: false`).
+ * - `options` may be omitted when default keys have been configured via {@link configure}.
  *
- * @typeParam T - Expected shape of the recovered license payload object.
+ * @typeParam T - Expected shape of the recovered application payload object.
  * @param key - Hyphen-separated four-digit numeric license key.
- * @param options - Verification/decryption credentials and optional `checkExpiry` / metadata constraints.
+ * @param options - Optional decryption/verification credentials (`encryptionKey`, `publicKey`, `checkExpiry`).
  * @returns The original plain payload object.
- * @throws {LicenseValidationError} For invalid options.
+ * @throws {LicenseValidationError} For invalid options or misplaced application fields.
  * @throws {LicenseKeyError} For invalid or missing required keys.
  * @throws {LicenseFormatError} For malformed numeric keys.
  * @throws {LicenseVersionError} For unsupported format/schema versions or disallowed v1 keys.
  * @throws {LicenseSignatureError} When Ed25519 signature verification fails.
  * @throws {LicenseDecryptionError} When AES-256-GCM authentication, decompression, or JSON parsing fails.
- * @throws {LicenseMetadataError} When metadata constraints fail or the license is revoked.
+ * @throws {LicenseMetadataError} When `licenseId` mismatches or the license is revoked.
  * @throws {LicenseClockError} When `checkExpiry: true` and clock rollback is detected.
  * @throws {LicenseExpiredError} When `checkExpiry: true` and the license has expired.
  *
  * @example
  * ```js
- * const payload = dcrypt(key, { publicKey, checkExpiry: true });
+ * const payload = dcrypt(key, { encryptionKey });
  * ```
  */
 export declare function dcrypt<T extends LicenseData = LicenseData>(
   key: string,
-  options: DcryptOptions
+  options?: DcryptOptions
 ): T;
 
 /**
  * Asynchronously generates a formatted four-digit numeric license key using
  * non-blocking `crypto.scrypt` when passphrase encryption is enabled.
- *
- * Ideal for Node.js servers issuing encrypted licenses concurrently without
- * blocking the event loop.
  */
 export declare function generateAsync<T extends LicenseData>(
   data: T,
-  options: GenerateV2Options
+  options?: GenerateV2Options
 ): Promise<string>;
 export declare function generateAsync<T extends LicenseData>(
   data: T,
@@ -341,7 +412,7 @@ export declare function generateAsync<T extends LicenseData>(
 ): Promise<string>;
 export declare function generateAsync<T extends LicenseData>(
   data: T,
-  options: GenerateOptions
+  options?: GenerateOptions
 ): Promise<string>;
 
 /**
@@ -350,7 +421,7 @@ export declare function generateAsync<T extends LicenseData>(
  */
 export declare function verifyAsync<T extends LicenseData = LicenseData>(
   key: string,
-  options: VerifyOptions
+  options?: VerifyOptions
 ): Promise<LicenseResult<T>>;
 
 /**
@@ -359,5 +430,5 @@ export declare function verifyAsync<T extends LicenseData = LicenseData>(
  */
 export declare function dcryptAsync<T extends LicenseData = LicenseData>(
   key: string,
-  options: DcryptOptions
+  options?: DcryptOptions
 ): Promise<T>;

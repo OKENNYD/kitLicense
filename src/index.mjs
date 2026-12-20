@@ -1,6 +1,9 @@
 import pkg from './index.js';
 
 export const {
+  configure,
+  resetConfiguration,
+  createLicenseClient,
   generate,
   generateAsync,
   verify,

@@ -1,18 +1,35 @@
 'use strict';
 
-const { BrowserLicenseError, verifyBrowser } = require('./browser-verify');
+const {
+  MAX_INTERVAL_MS,
+  BrowserLicenseError,
+  mergeBrowserConfig,
+  assertAllowedBrowserOptions,
+  validateIntervalSecondsBrowser,
+  verifyBrowser,
+} = require('./browser-verify');
 
-const DEFAULT_INTERVAL_MS = 1000;
-const MAX_INTERVAL_MS = 2147483647;
 const DEFAULT_RUNTIME_ROLLBACK_TOLERANCE_MS = 5000;
 
-function isPlainObject(value) {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
+const BROWSER_WATCH_ALLOWED_OPTIONS = new Set([
+  'interval',
+  'publicKey',
+  'publicKeys',
+  'verifier',
+  'verifyUrl',
+  'fetchOptions',
+  'fetch',
+  'now',
+  'clockToleranceMs',
+  'length',
+  'strictLength',
+  'maxPayloadBytes',
+  'licenseId',
+  'revokedLicenseIds',
+  'autoStart',
+  'detectClockRollback',
+  'onError',
+]);
 
 function isLicenseRenewal(prevStatus, nextStatus, prevKey, nextKey) {
   if (!prevStatus || !prevStatus.valid || !nextStatus || !nextStatus.valid) {
@@ -28,53 +45,49 @@ function isLicenseRenewal(prevStatus, nextStatus, prevKey, nextKey) {
 
 /**
  * Browser-safe asynchronous license watcher with zero Node.js built-ins.
- * Uses periodic polling, a direct expiration deadline timeout, AbortController
- * cancellation, runtime clock rollback detection, and safe listener isolation.
+ * `options.interval` is specified in **seconds** (default `1` second) and converted
+ * to milliseconds internally.
  */
 class BrowserLicenseWatcher {
   constructor(key, options, callback) {
-    if (!isPlainObject(options)) {
-      throw new BrowserLicenseError('Options must be a non-null plain object.', 'LICENSE_VALIDATION_ERROR');
+    let explicitOptions = options;
+    let resolvedCallback = callback;
+    if (typeof options === 'function' && callback === undefined) {
+      explicitOptions = undefined;
+      resolvedCallback = options;
     }
 
-    const interval = options.interval === undefined || options.interval === null
-      ? DEFAULT_INTERVAL_MS
-      : options.interval;
+    const opts = mergeBrowserConfig(explicitOptions, BROWSER_WATCH_ALLOWED_OPTIONS);
+    assertAllowedBrowserOptions(opts, BROWSER_WATCH_ALLOWED_OPTIONS, 'watchBrowser()');
 
-    if (
-      typeof interval !== 'number' ||
-      !Number.isSafeInteger(interval) ||
-      interval <= 0 ||
-      interval > MAX_INTERVAL_MS
-    ) {
-      throw new BrowserLicenseError(
-        `Option "interval" must be a positive integer up to ${MAX_INTERVAL_MS} ms.`,
-        'LICENSE_VALIDATION_ERROR'
-      );
-    }
+    const { intervalSeconds, intervalMs } = validateIntervalSecondsBrowser(opts.interval);
 
-    if (options.now !== undefined && options.now !== null && typeof options.now !== 'function') {
+    if (opts.now !== undefined && opts.now !== null && typeof opts.now !== 'function') {
       throw new BrowserLicenseError(
         'Watcher option "now" must be a clock function (e.g. () => Date.now()).',
         'LICENSE_VALIDATION_ERROR'
       );
     }
 
-    if (callback !== undefined && callback !== null && typeof callback !== 'function') {
+    if (
+      resolvedCallback !== undefined &&
+      resolvedCallback !== null &&
+      typeof resolvedCallback !== 'function'
+    ) {
       throw new BrowserLicenseError('Watcher callback must be a function.', 'LICENSE_VALIDATION_ERROR');
     }
 
-    if (options.onError !== undefined && options.onError !== null && typeof options.onError !== 'function') {
+    if (opts.onError !== undefined && opts.onError !== null && typeof opts.onError !== 'function') {
       throw new BrowserLicenseError('Option "onError" must be a function.', 'LICENSE_VALIDATION_ERROR');
     }
 
-    const autoStart = options.autoStart === undefined ? true : options.autoStart;
+    const autoStart = opts.autoStart === undefined ? true : opts.autoStart;
     if (typeof autoStart !== 'boolean') {
       throw new BrowserLicenseError('Option "autoStart" must be a boolean.', 'LICENSE_VALIDATION_ERROR');
     }
 
     const detectClockRollback =
-      options.detectClockRollback === undefined ? true : options.detectClockRollback;
+      opts.detectClockRollback === undefined ? true : opts.detectClockRollback;
     if (typeof detectClockRollback !== 'boolean') {
       throw new BrowserLicenseError(
         'Option "detectClockRollback" must be a boolean.',
@@ -82,16 +95,39 @@ class BrowserLicenseWatcher {
       );
     }
 
+    // Build clean verify-only snapshot
+    const verifyOpts = {};
+    for (const k of [
+      'publicKey',
+      'publicKeys',
+      'verifier',
+      'verifyUrl',
+      'fetchOptions',
+      'fetch',
+      'now',
+      'clockToleranceMs',
+      'length',
+      'strictLength',
+      'maxPayloadBytes',
+      'licenseId',
+      'revokedLicenseIds',
+    ]) {
+      if (opts[k] !== undefined) {
+        verifyOpts[k] = opts[k];
+      }
+    }
+
     this._key = key;
     this._lastCheckedKey = null;
-    this._options = { ...options };
-    this._interval = interval;
-    this._callback = callback || null;
-    this._onError = options.onError || null;
+    this._verifyOptions = verifyOpts;
+    this._interval = intervalSeconds;
+    this._intervalMs = intervalMs;
+    this._callback = resolvedCallback || null;
+    this._onError = opts.onError || null;
     this._detectClockRollback = detectClockRollback;
     this._rollbackToleranceMs =
-      options.clockToleranceMs !== undefined && options.clockToleranceMs !== null
-        ? options.clockToleranceMs
+      opts.clockToleranceMs !== undefined && opts.clockToleranceMs !== null
+        ? opts.clockToleranceMs
         : DEFAULT_RUNTIME_ROLLBACK_TOLERANCE_MS;
 
     this._listeners = new Map();
@@ -143,8 +179,13 @@ class BrowserLicenseWatcher {
   get statusStale() {
     return this._lastCheckFailed && this._status !== null;
   }
+  /** Configured polling interval in seconds. */
   get interval() {
     return this._interval;
+  }
+  /** Internal polling interval in milliseconds (`interval * 1000`). */
+  get intervalMs() {
+    return this._intervalMs;
   }
 
   getStatus() {
@@ -202,7 +243,7 @@ class BrowserLicenseWatcher {
         return;
       }
       void this._runCheck();
-    }, this._interval);
+    }, this._intervalMs);
 
     return this;
   }
@@ -313,7 +354,7 @@ class BrowserLicenseWatcher {
     let currentNowMs;
 
     try {
-      const rawNow = this._options.now ? this._options.now() : Date.now();
+      const rawNow = this._verifyOptions.now ? this._verifyOptions.now() : Date.now();
       currentNowMs = rawNow instanceof Date ? rawNow.getTime() : rawNow;
       if (typeof currentNowMs !== 'number' || !Number.isSafeInteger(currentNowMs)) {
         throw new BrowserLicenseError('Clock function returned an invalid timestamp.', 'LICENSE_VALIDATION_ERROR');
@@ -347,12 +388,11 @@ class BrowserLicenseWatcher {
         }
         nextStatus = await verifyBrowser(
           checkedKey,
-          { ...this._options, now: currentNowMs },
+          { ...this._verifyOptions, now: currentNowMs },
           controller ? controller.signal : undefined
         );
       }
     } catch (err) {
-      // Ignore superseded or aborted checks after stop/destroy/updateKey
       if (this._destroyed || seq !== this._checkSeq) {
         return null;
       }
@@ -467,6 +507,7 @@ function watchBrowser(key, options, callback) {
 }
 
 module.exports = {
+  BROWSER_WATCH_ALLOWED_OPTIONS,
   BrowserLicenseWatcher,
   watchBrowser,
 };

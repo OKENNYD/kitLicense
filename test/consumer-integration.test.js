@@ -14,7 +14,7 @@ describe('Realistic Node.js consumer package integration (CJS + ESM)', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-license-consumer-'));
     try {
       // Simulate an installed consumer project containing ONLY the files published in package.json "files"
-      const installedDir = path.join(tmpDir, 'node_modules', 'kit-license');
+      const installedDir = path.join(tmpDir, 'node_modules', '@okennyd', 'kisense');
       fs.mkdirSync(installedDir, { recursive: true });
       fs.copyFileSync(path.join(pkgRoot, 'package.json'), path.join(installedDir, 'package.json'));
       fs.cpSync(path.join(pkgRoot, 'src'), path.join(installedDir, 'src'), { recursive: true });
@@ -28,27 +28,33 @@ describe('Realistic Node.js consumer package integration (CJS + ESM)', () => {
         `
 const assert = require('node:assert/strict');
 const {
+  configure,
+  resetConfiguration,
   generate,
   verify,
   dcrypt,
   watch,
   generateKeyPair,
   generateEncryptionKey,
-} = require('kit-license');
+} = require('@okennyd/kisense');
 
 const { publicKey, privateKey } = generateKeyPair();
 const encKey = generateEncryptionKey();
 const key = generate(
-  { seats: 10, org: 'ConsumerCJS' },
-  { privateKey, encryptionKey: encKey, product: 'app', expiry: '2029-01-01T00:00:00Z' }
+  { product: 'app', seats: 10, org: 'ConsumerCJS' },
+  { privateKey, encryptionKey: encKey, expiry: '2029-01-01T00:00:00Z' }
 );
-const res = verify(key, { publicKey, encryptionKey: encKey, product: 'app' });
+configure({ publicKey, encryptionKey: encKey });
+const res = verify(key);
 assert.equal(res.valid, true);
-assert.deepEqual(dcrypt(key, { publicKey, encryptionKey: encKey }), { seats: 10, org: 'ConsumerCJS' });
+assert.deepEqual(dcrypt(key), { product: 'app', seats: 10, org: 'ConsumerCJS' });
 
-const w = watch(key, { publicKey, product: 'app', interval: 1000 });
+const w = watch(key, { interval: 30 });
 assert.equal(w.status.valid, true);
+assert.equal(w.interval, 30);
+assert.equal(w.intervalMs, 30000);
 w.destroy();
+resetConfiguration();
 console.log('CJS_OK');
 `
       );
@@ -56,26 +62,30 @@ console.log('CJS_OK');
       const cjsOut = execFileSync(process.execPath, [cjsScript], { cwd: tmpDir, encoding: 'utf8' });
       assert.equal(cjsOut.trim(), 'CJS_OK');
 
-      // 2. ESM consumer script (also verifies browser-verify works from subpath without React!)
+      // 2. ESM consumer script (no React installed!)
       const esmScript = path.join(tmpDir, 'app.mjs');
       fs.writeFileSync(
         esmScript,
         `
 import assert from 'node:assert/strict';
-import { generate, verify, dcrypt, generateKeyPair, generateAsync, verifyAsync } from 'kit-license';
+import { generate, verify, dcrypt, generateKeyPair, generateAsync, verifyAsync, dcryptAsync } from '@okennyd/kisense';
 
 const { publicKey, privateKey } = generateKeyPair();
 const key = await generateAsync(
-  { seats: 25, org: 'ConsumerESM' },
-  { privateKey, encryptionKey: 'consumer-passphrase-2026', product: 'vensale', expiry: '2029-01-01T00:00:00Z' }
+  { product: 'vensale', seats: 25, org: 'ConsumerESM' },
+  { privateKey, encryptionKey: 'consumer-passphrase-2026', expiry: '2029-01-01T00:00:00Z' }
 );
-const res = await verifyAsync(key, { publicKey, encryptionKey: 'consumer-passphrase-2026', product: 'vensale' });
+const res = await verifyAsync(key, { publicKey, encryptionKey: 'consumer-passphrase-2026' });
 assert.equal(res.valid, true);
-assert.deepEqual(res.data, { seats: 25, org: 'ConsumerESM' });
+assert.deepEqual(res.data, { product: 'vensale', seats: 25, org: 'ConsumerESM' });
+assert.deepEqual(
+  await dcryptAsync(key, { encryptionKey: 'consumer-passphrase-2026' }),
+  { product: 'vensale', seats: 25, org: 'ConsumerESM' }
+);
 
-const plainKey = generate({ plan: 'pro' }, { privateKey, product: 'vensale' });
-assert.equal(verify(plainKey, { publicKey, product: 'vensale' }).valid, true);
-assert.deepEqual(dcrypt(plainKey, { publicKey }), { plan: 'pro' });
+const plainKey = generate({ product: 'vensale', plan: 'pro' }, { privateKey });
+assert.equal(verify(plainKey, { publicKey }).valid, true);
+assert.deepEqual(dcrypt(plainKey, { publicKey }), { product: 'vensale', plan: 'pro' });
 console.log('ESM_OK');
 `
       );

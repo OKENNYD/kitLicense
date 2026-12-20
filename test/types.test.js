@@ -75,8 +75,8 @@ describe('TypeScript declarations and IntelliSense compatibility', () => {
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-license-types-'));
     try {
-      // Simulate an actual installed consumer package under node_modules/kit-license
-      const installedPkgDir = path.join(tmpDir, 'node_modules', 'kit-license');
+      // Simulate an actual installed consumer package under node_modules/@okennyd/kisense
+      const installedPkgDir = path.join(tmpDir, 'node_modules', '@okennyd', 'kisense');
       fs.mkdirSync(installedPkgDir, { recursive: true });
       fs.copyFileSync(
         path.join(pkgRoot, 'package.json'),
@@ -114,6 +114,9 @@ declare function require(id: string): any;
         path.join(tmpDir, 'consumer-esm.mts'),
         `
 import license, {
+  configure,
+  resetConfiguration,
+  createLicenseClient,
   generate,
   generateAsync,
   verify,
@@ -136,13 +139,19 @@ import license, {
   LicenseMetadataError,
   LicenseClockError,
   LicenseExpiredError,
+  type LicenseConfig,
+  type LicenseClient,
   type LicenseData,
   type LicenseResult,
   type LicenseEvent,
   type Watcher,
-} from 'kit-license';
+} from '@okennyd/kisense';
 
 interface MyPayload extends LicenseData {
+  product: string;
+  plan: string;
+  features: string[];
+  machineId: string;
   seats: number;
   org: string;
 }
@@ -153,15 +162,23 @@ const privPem: string = pair.privateKey;
 const derivedPub: string = derivePublicKey(privPem);
 const encKey: Buffer = generateEncryptionKey();
 
+const cfg: LicenseConfig = { publicKey: pubPem, encryptionKey: encKey };
+configure(cfg);
+const client: LicenseClient = createLicenseClient({ publicKey: pubPem });
+void client.verify('1234-5678');
+
 const key: string = generate<MyPayload>(
-  { seats: 10, org: 'Acme' },
   {
-    privateKey: privPem,
-    encryptionKey: encKey,
     product: 'acme-pro',
     plan: 'enterprise',
     features: ['sso'],
     machineId: 'dev-1',
+    seats: 10,
+    org: 'Acme',
+  },
+  {
+    privateKey: privPem,
+    encryptionKey: encKey,
     expiry: '2028-01-01T00:00:00Z',
   }
 );
@@ -169,10 +186,10 @@ const key: string = generate<MyPayload>(
 const result: LicenseResult<MyPayload> = verify<MyPayload>(key, {
   publicKey: pubPem,
   encryptionKey: encKey,
-  product: 'acme-pro',
-  requiredFeatures: ['sso'],
   revokedLicenseIds: ['rev-1'],
 });
+const resultConfigured: LicenseResult<MyPayload> = verify<MyPayload>(key);
+void resultConfigured;
 
 if (result.valid) {
   const status: 'valid' = result.status;
@@ -190,19 +207,27 @@ if (result.valid) {
 }
 
 const recovered: MyPayload = dcrypt<MyPayload>(key, {
-  publicKey: derivedPub,
   encryptionKey: encKey,
   checkExpiry: true,
 });
+const recoveredWithPub: MyPayload = dcrypt<MyPayload>(key, {
+  publicKey: derivedPub,
+  encryptionKey: encKey,
+});
 void recovered.seats;
+void recoveredWithPub.org;
 
 const watcher: Watcher<MyPayload> = watch<MyPayload>(
   key,
-  { publicKey: pubPem, interval: 1000, now: () => Date.now() },
+  { interval: 30, now: () => Date.now() },
   async (s) => {
     void s.status;
   }
 );
+const intervalSec: number = watcher.interval;
+const intervalMs: number = watcher.intervalMs;
+void intervalSec;
+void intervalMs;
 
 const eventName: LicenseEvent = 'expired';
 watcher.on(eventName, (status) => {
@@ -225,11 +250,12 @@ void okCheck;
 void stale;
 watcher.updateKey(key);
 watcher.destroy();
+resetConfiguration();
 
 // Verify async APIs & error class .code / .details typing
 const asyncCheck = async () => {
   const ak: string = await generateAsync<MyPayload>(
-    { seats: 5, org: 'Async' },
+    { product: 'a', plan: 'pro', features: [], machineId: 'm', seats: 5, org: 'Async' },
     { privateKey: privPem, encryptionKey: 'async-passphrase-123' }
   );
   const ar: LicenseResult<MyPayload> = await verifyAsync<MyPayload>(ak, {
@@ -237,7 +263,6 @@ const asyncCheck = async () => {
     encryptionKey: 'async-passphrase-123',
   });
   const ad: MyPayload = await dcryptAsync<MyPayload>(ak, {
-    publicKey: pubPem,
     encryptionKey: 'async-passphrase-123',
   });
   void ar.valid;
@@ -275,6 +300,10 @@ void LicenseWatcher;
 watcher.on('nonexistent', () => {});
 // @ts-expect-error static Date for watcher now must be rejected
 watch(key, { publicKey: pubPem, now: new Date() });
+// @ts-expect-error application metadata must not be passed in generate() options
+generate({ seats: 1 }, { privateKey: privPem, product: 'wrong-place' });
+// @ts-expect-error application metadata must not be passed in verify() options
+verify(key, { publicKey: pubPem, product: 'wrong-place' });
 `
       );
 
@@ -282,13 +311,13 @@ watch(key, { publicKey: pubPem, now: new Date() });
       fs.writeFileSync(
         path.join(tmpDir, 'consumer-cjs.cts'),
         `
-import license = require('kit-license');
+import license = require('@okennyd/kisense');
 
 const { publicKey, privateKey } = license.generateKeyPair();
 const key: string = license.generate({ plan: 'pro' }, { privateKey, expiry: '2028-01-01T00:00:00Z' });
 const res = license.verify(key, { publicKey });
 const data = license.dcrypt(key, { publicKey });
-const w = license.watch(key, { publicKey, interval: 2000 });
+const w = license.watch(key, { publicKey, interval: 30 });
 w.on('invalid', (s) => {
   void s.reason;
 });
@@ -302,13 +331,14 @@ void data;
       fs.writeFileSync(
         path.join(tmpDir, 'consumer-js.cjs'),
         `
-const license = require('kit-license');
+const license = require('@okennyd/kisense');
 
 const { publicKey, privateKey } = license.generateKeyPair();
-const key = license.generate({ user: 'alice' }, { privateKey, product: 'app-js' });
-const status = license.verify(key, { publicKey, product: 'app-js' });
-const recovered = license.dcrypt(key, { publicKey });
-const watcher = license.watch(key, { publicKey, interval: 1000 }, (s) => {
+license.configure({ publicKey });
+const key = license.generate({ user: 'alice', product: 'app-js' }, { privateKey });
+const status = license.verify(key);
+const recovered = license.dcrypt(key);
+const watcher = license.watch(key, { interval: 30 }, (s) => {
   if (s.valid) {
     void s.licenseId;
   }
@@ -317,6 +347,7 @@ watcher.on('expired', (s) => {
   void s.expiry;
 });
 watcher.destroy();
+license.resetConfiguration();
 void status.valid;
 void recovered;
 `
@@ -326,17 +357,19 @@ void recovered;
       fs.writeFileSync(
         path.join(tmpDir, 'consumer-js.mjs'),
         `
-import license, { generate, verify, dcrypt, watch, generateKeyPair } from 'kit-license';
+import license, { configure, resetConfiguration, generate, verify, dcrypt, watch, generateKeyPair } from '@okennyd/kisense';
 
 const { publicKey, privateKey } = generateKeyPair();
-const key = generate({ user: 'bob' }, { privateKey, product: 'app-mjs' });
-const status = verify(key, { publicKey, product: 'app-mjs' });
-const recovered = dcrypt(key, { publicKey });
-const watcher = watch(key, { publicKey, interval: 1000 });
+configure({ publicKey });
+const key = generate({ user: 'bob', product: 'app-mjs' }, { privateKey });
+const status = verify(key);
+const recovered = dcrypt(key);
+const watcher = watch(key, { interval: 10 });
 watcher.on('valid', (s) => {
   void s.data;
 });
 watcher.destroy();
+resetConfiguration();
 void license;
 void status.valid;
 void recovered;
@@ -372,11 +405,11 @@ void recovered;
 
       runTsc(['-p', path.join(tmpDir, 'tsconfig.json')], tmpDir);
 
-      // 5. Classic CommonJS TypeScript consumer (module: CommonJS, moduleResolution: bundler/node)
+      // 5. Classic Bundler TypeScript consumer
       fs.writeFileSync(
         path.join(tmpDir, 'consumer-classic.ts'),
         `
-import { generate, verify, dcrypt, watch, generateKeyPair, type LicenseResult } from 'kit-license';
+import { generate, verify, dcrypt, watch, generateKeyPair, type LicenseResult } from '@okennyd/kisense';
 
 interface ClassicPayload {
   [key: string]: unknown;
@@ -387,7 +420,7 @@ const { publicKey, privateKey } = generateKeyPair();
 const k = generate<ClassicPayload>({ tier: 'pro' }, { privateKey });
 const r: LicenseResult<ClassicPayload> = verify<ClassicPayload>(k, { publicKey });
 const d = dcrypt<ClassicPayload>(k, { publicKey });
-const w = watch<ClassicPayload>(k, { publicKey });
+const w = watch<ClassicPayload>(k, { publicKey, interval: 15 });
 w.on('renewed', (next, prev) => {
   void next.data?.tier;
   void prev.status;

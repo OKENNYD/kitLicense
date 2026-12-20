@@ -16,30 +16,29 @@ describe('verify()', () => {
   const secret = 'verify-secret-key';
 
   describe('v2 Ed25519 verification', () => {
-    it('verifies a valid v2 license and returns structured metadata and remainingMs', () => {
+    it('verifies a valid v2 license and returns structured payload data and remainingMs', () => {
       const issuedAt = '2027-01-01T00:00:00.000Z';
       const expiry = '2027-12-31T23:59:59.000Z';
       const now = Date.parse('2027-12-31T23:59:00.000Z');
-      const data = { user: 'jane', seats: 12 };
+      const data = {
+        user: 'jane',
+        seats: 12,
+        product: 'studio-pro',
+        customer: 'jane-inc',
+        plan: 'business',
+        features: ['export', 'sync'],
+      };
 
       const key = generate(data, {
         privateKey,
         issuedAt,
         expiry,
         licenseId: 'lic-100',
-        product: 'studio-pro',
-        customer: 'jane-inc',
-        plan: 'business',
-        features: ['export', 'sync'],
       });
 
       const result = verify(key, {
         publicKey,
         now,
-        product: 'studio-pro',
-        customer: 'jane-inc',
-        plan: ['pro', 'business'],
-        requiredFeatures: ['sync'],
         licenseId: 'lic-100',
       });
 
@@ -58,7 +57,7 @@ describe('verify()', () => {
     });
 
     it('rejects licenses signed with an untrusted key or modified in any digit', () => {
-      const key = generate({ user: 'alice' }, { privateKey, product: 'app' });
+      const key = generate({ user: 'alice', product: 'app' }, { privateKey });
 
       const wrongKeyRes = verify(key, { publicKey: otherKeys.publicKey });
       assert.equal(wrongKeyRes.valid, false);
@@ -78,31 +77,31 @@ describe('verify()', () => {
       }
     });
 
-    it('validates product, customer, plan, machineId, licenseId, requiredFeatures, and revocation constraints', () => {
+    it('validates licenseId and revocation constraints and rejects application-specific options in verify()', () => {
       const key = generate(
-        { ok: true },
         {
-          privateKey,
-          licenseId: 'lic-meta',
+          ok: true,
           product: 'product-a',
           customer: 'cust-1',
           plan: 'starter',
           machineId: 'machine-abc',
           features: ['basic'],
+        },
+        {
+          privateKey,
+          licenseId: 'lic-meta',
         }
       );
 
-      assert.equal(verify(key, { publicKey, product: 'product-b' }).errorCode, 'LICENSE_METADATA_ERROR');
-      assert.equal(verify(key, { publicKey, customer: 'cust-2' }).errorCode, 'LICENSE_METADATA_ERROR');
-      assert.equal(verify(key, { publicKey, plan: 'enterprise' }).errorCode, 'LICENSE_METADATA_ERROR');
-      assert.equal(verify(key, { publicKey, machineId: 'machine-xyz' }).errorCode, 'LICENSE_METADATA_ERROR');
-      assert.equal(verify(key, { publicKey, licenseId: 'other-id' }).errorCode, 'LICENSE_METADATA_ERROR');
-      assert.equal(
-        verify(key, { publicKey, requiredFeatures: ['basic', 'sso'] }).errorCode,
-        'LICENSE_METADATA_ERROR'
-      );
+      // Misplaced application-specific fields in verify() options must throw
+      assert.throws(() => verify(key, { publicKey, product: 'product-b' }), LicenseValidationError);
+      assert.throws(() => verify(key, { publicKey, customer: 'cust-2' }), LicenseValidationError);
+      assert.throws(() => verify(key, { publicKey, plan: 'enterprise' }), LicenseValidationError);
+      assert.throws(() => verify(key, { publicKey, machineId: 'machine-xyz' }), LicenseValidationError);
+      assert.throws(() => verify(key, { publicKey, requiredFeatures: ['basic'] }), LicenseValidationError);
 
-      // Revocation via array, Set, and predicate function
+      // licenseId mismatch & revocation via array, Set, and predicate function
+      assert.equal(verify(key, { publicKey, licenseId: 'other-id' }).errorCode, 'LICENSE_METADATA_ERROR');
       assert.equal(
         verify(key, { publicKey, revokedLicenseIds: ['lic-meta'] }).errorCode,
         'LICENSE_METADATA_ERROR'
@@ -116,7 +115,7 @@ describe('verify()', () => {
         'LICENSE_METADATA_ERROR'
       );
       assert.equal(
-        verify(key, { publicKey, machineId: 'machine-abc', revokedLicenseIds: ['other'] }).valid,
+        verify(key, { publicKey, licenseId: 'lic-meta', revokedLicenseIds: ['other'] }).valid,
         true
       );
     });
@@ -192,20 +191,20 @@ describe('verify()', () => {
 
     it('handles encrypted v2 licenses both with and without encryptionKey', () => {
       const key = generate(
-        { privateField: 'confidential' },
-        { privateKey, encryptionKey: 'strong-aes-passphrase', product: 'vault' }
+        { privateField: 'confidential', product: 'vault' },
+        { privateKey, encryptionKey: 'strong-aes-passphrase' }
       );
 
       // Public key only -> valid, encrypted=true, data=null
-      const pubOnly = verify(key, { publicKey, product: 'vault' });
+      const pubOnly = verify(key, { publicKey });
       assert.equal(pubOnly.valid, true);
       assert.equal(pubOnly.encrypted, true);
       assert.equal(pubOnly.data, null);
 
       // Public key + right encryptionKey -> valid, data decrypted
-      const full = verify(key, { publicKey, encryptionKey: 'strong-aes-passphrase', product: 'vault' });
+      const full = verify(key, { publicKey, encryptionKey: 'strong-aes-passphrase' });
       assert.equal(full.valid, true);
-      assert.deepEqual(full.data, { privateField: 'confidential' });
+      assert.deepEqual(full.data, { privateField: 'confidential', product: 'vault' });
 
       // Public key + wrong encryptionKey -> invalid
       const badAes = verify(key, { publicKey, encryptionKey: 'wrong-aes-passphrase' });

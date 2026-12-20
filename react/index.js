@@ -5,6 +5,8 @@ const React = require('react');
 const { createReactIntegration } = require('./create-react-integration');
 const {
   BrowserLicenseError,
+  configure,
+  resetConfiguration,
   verifyBrowser,
   importEd25519PublicKey,
   parseNumericLicenseBrowser,
@@ -16,6 +18,8 @@ const { LicenseGuard, useLicense } = createReactIntegration(React);
 module.exports = {
   LicenseGuard,
   useLicense,
+  configure,
+  resetConfiguration,
   verifyBrowser,
   watchBrowser,
   BrowserLicenseWatcher,

@@ -1,5 +1,5 @@
 /**
- * Machine-readable error codes emitted by `kit-license` error classes and
+ * Machine-readable error codes emitted by `@okennyd/kisense` error classes and
  * returned in `LicenseResult.errorCode` on invalid licenses.
  */
 export type LicenseErrorCode =
@@ -17,7 +17,7 @@ export type LicenseErrorCode =
   | 'LICENSE_WATCHER_DESTROYED';
 
 /**
- * Base error class for all errors thrown by `kit-license`.
+ * Base error class for all errors thrown by `@okennyd/kisense`.
  *
  * Every subclass exposes a stable {@link LicenseError.code} string and
  * optional structured {@link LicenseError.details}.
@@ -90,9 +90,8 @@ export declare class LicenseDecryptionError extends LicenseError {
 }
 
 /**
- * Thrown when signed metadata constraints (`product`, `customer`, `plan`,
- * `requiredFeatures`, `machineId`, `licenseId`) fail or the license has been
- * revoked via `revokedLicenseIds`.
+ * Thrown when license identity validation (`licenseId`) fails or the license
+ * has been revoked via `revokedLicenseIds`.
  */
 export declare class LicenseMetadataError extends LicenseError {
   constructor(message: string, details?: Record<string, unknown>);

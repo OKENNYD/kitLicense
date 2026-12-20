@@ -4,6 +4,8 @@ const crypto = require('node:crypto');
 const { LicenseValidationError, LicenseMetadataError } = require('../errors');
 
 const MAX_INTERVAL_MS = 2147483647; // Max 32-bit signed int for Node.js timers
+const MAX_INTERVAL_SECONDS = Math.floor(MAX_INTERVAL_MS / 1000); // 2,147,483 seconds
+const DEFAULT_INTERVAL_SECONDS = 1; // 1 second
 const DEFAULT_INTERVAL_MS = 1000;
 const DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024; // 64 KiB
 const MAX_ALLOWED_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB hard safety cap
@@ -13,6 +15,19 @@ const MAX_JSON_DEPTH = 32;
 // Strict ISO-8601 timestamp with explicit timezone offset (Z or ±HH:MM), years 0001..9999
 const STRICT_ISO_8601_REGEX =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
+// Application-specific fields that belong in `data` (not in `options`)
+const APPLICATION_DATA_FIELDS = new Set([
+  'product',
+  'customer',
+  'plan',
+  'features',
+  'requiredFeatures',
+  'machineId',
+  'seats',
+  'region',
+  'limits',
+]);
 
 /**
  * Check whether an object is a plain object (`Object.prototype` or `null` prototype).
@@ -30,7 +45,6 @@ function isPlainObject(value) {
 
 /**
  * Strictly validate that an options argument is a plain object.
- * Rejects arrays, Dates, Maps, Sets, Buffers, and custom class instances.
  *
  * @param {unknown} options
  * @returns {object}
@@ -43,8 +57,32 @@ function validateOptionsObject(options) {
 }
 
 /**
+ * Reject unknown or misplaced application-specific keys in an options object.
+ *
+ * @param {object} options
+ * @param {Set<string>} allowedKeys
+ * @param {string} contextName
+ */
+function assertAllowedOptionKeys(options, allowedKeys, contextName) {
+  for (const key of Object.keys(options)) {
+    if (allowedKeys.has(key)) {
+      continue;
+    }
+    if (APPLICATION_DATA_FIELDS.has(key)) {
+      throw new LicenseValidationError(
+        `Option "${key}" is application-specific metadata and is not allowed in ${contextName} options. Pass application fields inside the "data" payload and inspect "result.data" after verification.`,
+        { option: key, context: contextName }
+      );
+    }
+    throw new LicenseValidationError(
+      `Unsupported option "${key}" passed to ${contextName}.`,
+      { option: key, context: contextName }
+    );
+  }
+}
+
+/**
  * Strictly validate an optional boolean configuration option.
- * Rejects truthy/falsy non-booleans such as "false", 0, or 1.
  *
  * @param {unknown} value
  * @param {string} name
@@ -62,16 +100,7 @@ function validateOptionalBoolean(value, name, defaultValue) {
 }
 
 /**
- * Recursively validate a JSON-compatible value:
- * - Allows plain objects, arrays, strings, finite numbers, booleans, and null.
- * - Rejects circular references, BigInt, functions, symbols, undefined, NaN/Infinity,
- *   nested class instances (including Date, Map, Set, RegExp, Buffer), getter accessors,
- *   custom toJSON properties, and nesting deeper than MAX_JSON_DEPTH.
- *
- * @param {unknown} value
- * @param {Set<object>} ancestors
- * @param {number} depth
- * @param {string} path
+ * Recursively validate a JSON-compatible value.
  */
 function validateJsonValueRecursive(value, ancestors, depth, path) {
   if (depth > MAX_JSON_DEPTH) {
@@ -110,7 +139,6 @@ function validateJsonValueRecursive(value, ancestors, depth, path) {
     );
   }
 
-  // Object or Array
   if (ancestors.has(value)) {
     throw new LicenseValidationError(
       `License data contains a circular reference at "${path}".`
@@ -253,7 +281,7 @@ function resolveOptionalEncryptionKeyWithSource(options) {
 }
 
 /**
- * Backward-compatible helper returning only the resolved key (or null).
+ * Return only the resolved symmetric key (or null).
  *
  * @param {object} options
  * @returns {string|Buffer|null}
@@ -264,10 +292,6 @@ function resolveOptionalEncryptionKey(options) {
 
 /**
  * Validate a numeric millisecond timestamp is a safe integer within JavaScript's valid Date range.
- *
- * @param {number} value
- * @param {string} optionName
- * @returns {number}
  */
 function validateDateTimestampNumber(value, optionName) {
   if (!Number.isSafeInteger(value)) {
@@ -288,11 +312,7 @@ function validateDateTimestampNumber(value, optionName) {
 
 /**
  * Parse and validate a strict ISO-8601 date string (years 0001..9999, explicit timezone,
- * up to 9 fractional digits, no leap seconds, no calendar rollover, safe for low years 0001..0099).
- *
- * @param {string} value
- * @param {string} optionName
- * @returns {number}
+ * up to 9 fractional digits, no leap seconds, no calendar rollover, safe for years 0001..0099).
  */
 function parseStrictIsoString(value, optionName) {
   const match = STRICT_ISO_8601_REGEX.exec(value);
@@ -332,7 +352,6 @@ function parseStrictIsoString(value, optionName) {
     }
   }
 
-  // Use setUTCFullYear to avoid Date.UTC's special 1900+year behavior for years 0001..0099
   const checkUtc = new Date(0);
   checkUtc.setUTCFullYear(year, month - 1, day);
   if (
@@ -357,10 +376,6 @@ function parseStrictIsoString(value, optionName) {
 
 /**
  * Parse and validate an optional date/timestamp into epoch milliseconds.
- *
- * @param {Date|string|number|null|undefined} value
- * @param {string} [optionName='expiry']
- * @returns {number|null}
  */
 function parseTimestamp(value, optionName = 'expiry') {
   if (value === undefined || value === null) {
@@ -391,21 +406,12 @@ function parseTimestamp(value, optionName = 'expiry') {
   );
 }
 
-/**
- * Parse and validate an optional expiry date/timestamp into epoch milliseconds.
- *
- * @param {Date|string|number|null|undefined} expiry
- * @returns {number|null}
- */
 function parseExpiry(expiry) {
   return parseTimestamp(expiry, 'expiry');
 }
 
 /**
  * Validate optional numeric digit length target (must be a positive multiple of 4).
- *
- * @param {unknown} length
- * @returns {number|null}
  */
 function validateLength(length) {
   if (length === undefined || length === null) {
@@ -426,35 +432,49 @@ function validateLength(length) {
 }
 
 /**
- * Validate optional watcher polling interval in milliseconds (must be a positive safe integer).
+ * Validate watcher polling interval in **seconds** and convert to whole milliseconds.
+ * Accepts positive numbers in seconds up to `MAX_INTERVAL_SECONDS` (2,147,483s),
+ * requiring exact millisecond resolution (e.g. `30`, `1`, `0.5`, `0.025`).
  *
- * @param {unknown} interval
- * @returns {number}
+ * @param {unknown} intervalSeconds
+ * @returns {{ intervalSeconds: number, intervalMs: number }}
  */
-function validateInterval(interval) {
-  if (interval === undefined || interval === null) {
-    return DEFAULT_INTERVAL_MS;
+function validateIntervalSeconds(intervalSeconds) {
+  if (intervalSeconds === undefined || intervalSeconds === null) {
+    return {
+      intervalSeconds: DEFAULT_INTERVAL_SECONDS,
+      intervalMs: DEFAULT_INTERVAL_MS,
+    };
   }
 
   if (
-    typeof interval !== 'number' ||
-    !Number.isSafeInteger(interval) ||
-    interval <= 0 ||
-    interval > MAX_INTERVAL_MS
+    typeof intervalSeconds !== 'number' ||
+    !Number.isFinite(intervalSeconds) ||
+    intervalSeconds <= 0 ||
+    intervalSeconds > MAX_INTERVAL_SECONDS
   ) {
     throw new LicenseValidationError(
-      `Option "interval" must be a positive integer up to ${MAX_INTERVAL_MS} ms.`
+      `Option "interval" must be a positive number of seconds up to ${MAX_INTERVAL_SECONDS}.`
     );
   }
 
-  return interval;
+  const rawMs = intervalSeconds * 1000;
+  const intervalMs = Math.round(rawMs);
+  if (
+    intervalMs < 1 ||
+    intervalMs > MAX_INTERVAL_MS ||
+    Math.abs(rawMs - intervalMs) > 1e-9
+  ) {
+    throw new LicenseValidationError(
+      'Option "interval" (in seconds) must resolve to a whole positive number of milliseconds (minimum 0.001 seconds).'
+    );
+  }
+
+  return { intervalSeconds, intervalMs };
 }
 
 /**
  * Validate maximum allowed payload size in bytes.
- *
- * @param {unknown} maxPayloadBytes
- * @returns {number}
  */
 function validateMaxPayloadBytes(maxPayloadBytes) {
   if (maxPayloadBytes === undefined || maxPayloadBytes === null) {
@@ -477,9 +497,6 @@ function validateMaxPayloadBytes(maxPayloadBytes) {
 
 /**
  * Validate clock skew tolerance in milliseconds.
- *
- * @param {unknown} clockToleranceMs
- * @returns {number}
  */
 function validateClockTolerance(clockToleranceMs) {
   if (clockToleranceMs === undefined || clockToleranceMs === null) {
@@ -501,9 +518,6 @@ function validateClockTolerance(clockToleranceMs) {
 
 /**
  * Validate or generate a unique license ID.
- *
- * @param {unknown} licenseId
- * @returns {string}
  */
 function validateLicenseId(licenseId) {
   if (licenseId === undefined || licenseId === null) {
@@ -522,14 +536,6 @@ function validateLicenseId(licenseId) {
   return licenseId;
 }
 
-/**
- * Validate a bounded non-empty metadata string.
- *
- * @param {unknown} value
- * @param {string} name
- * @param {number} maxLen
- * @returns {string|undefined}
- */
 function validateOptionalString(value, name, maxLen) {
   if (value === undefined || value === null) {
     return undefined;
@@ -544,77 +550,19 @@ function validateOptionalString(value, name, maxLen) {
 }
 
 /**
- * Validate optional v2 license metadata fields for generate().
+ * Validate cryptographic envelope metadata for generate() (`keyId` only).
+ * Application-specific metadata belongs in the `data` payload.
  *
  * @param {object} options
- * @returns {object|null}
+ * @returns {{ keyId: string }|null}
  */
-function validateMetadataOptions(options) {
-  const meta = {};
-  let hasAny = false;
-
-  const product = validateOptionalString(options.product, 'product', 128);
-  if (product !== undefined) {
-    meta.product = product;
-    hasAny = true;
-  }
-
-  const customer = validateOptionalString(options.customer, 'customer', 128);
-  if (customer !== undefined) {
-    meta.customer = customer;
-    hasAny = true;
-  }
-
-  const plan = validateOptionalString(options.plan, 'plan', 64);
-  if (plan !== undefined) {
-    meta.plan = plan;
-    hasAny = true;
-  }
-
+function validateEnvelopeMetadataOptions(options) {
   const keyId = validateOptionalString(options.keyId, 'keyId', 64);
-  if (keyId !== undefined) {
-    meta.keyId = keyId;
-    hasAny = true;
-  }
-
-  const machineId = validateOptionalString(options.machineId, 'machineId', 128);
-  if (machineId !== undefined) {
-    meta.machineId = machineId;
-    hasAny = true;
-  }
-
-  if (options.features !== undefined && options.features !== null) {
-    if (!Array.isArray(options.features)) {
-      throw new LicenseValidationError('Option "features" must be an array of non-empty strings.');
-    }
-    if (options.features.length > 256) {
-      throw new LicenseValidationError('Option "features" must not contain more than 256 entries.');
-    }
-    const normalizedFeatures = [];
-    const seen = new Set();
-    for (const feat of options.features) {
-      if (typeof feat !== 'string' || feat.trim().length === 0 || feat.length > 64) {
-        throw new LicenseValidationError(
-          'Each entry in option "features" must be a non-empty string up to 64 characters.'
-        );
-      }
-      if (!seen.has(feat)) {
-        seen.add(feat);
-        normalizedFeatures.push(feat);
-      }
-    }
-    meta.features = normalizedFeatures;
-    hasAny = true;
-  }
-
-  return hasAny ? meta : null;
+  return keyId !== undefined ? { keyId } : null;
 }
 
 /**
  * Validate optional revocation checker (`revokedLicenseIds`: string[] | Set<string> | sync boolean predicate).
- *
- * @param {unknown} revoked
- * @returns {((licenseId: string) => boolean)|null}
  */
 function normalizeRevocationChecker(revoked) {
   if (revoked === undefined || revoked === null) {
@@ -663,82 +611,23 @@ function normalizeRevocationChecker(revoked) {
 }
 
 /**
- * Validate optional metadata matching constraints passed to verify() / dcrypt() / watch().
- *
- * @param {object} options
+ * Validate verification-level identity/revocation constraints (`licenseId` and `revokedLicenseIds`).
+ * Application-specific constraints are checked by the application on `result.data`.
  */
-function validateMetadataConstraints(options) {
-  const product = validateOptionalString(options.product, 'product', 128);
-  const customer = validateOptionalString(options.customer, 'customer', 128);
+function validateVerificationConstraints(options) {
   const licenseId = validateOptionalString(options.licenseId, 'licenseId', 128);
-  const machineId = validateOptionalString(options.machineId, 'machineId', 128);
   const isRevoked = normalizeRevocationChecker(options.revokedLicenseIds);
-
-  let plan;
-  if (options.plan !== undefined && options.plan !== null) {
-    if (typeof options.plan === 'string') {
-      plan = [validateOptionalString(options.plan, 'plan', 64)];
-    } else if (Array.isArray(options.plan) && options.plan.length > 0) {
-      plan = options.plan.map((p) => validateOptionalString(p, 'plan', 64));
-    } else {
-      throw new LicenseValidationError(
-        'Option "plan" must be a non-empty string or non-empty array of strings.'
-      );
-    }
-  }
-
-  let requiredFeatures;
-  if (options.requiredFeatures !== undefined && options.requiredFeatures !== null) {
-    if (!Array.isArray(options.requiredFeatures)) {
-      throw new LicenseValidationError(
-        'Option "requiredFeatures" must be an array of non-empty strings.'
-      );
-    }
-    requiredFeatures = options.requiredFeatures.map((f) =>
-      validateOptionalString(f, 'requiredFeatures', 64)
-    );
-  }
-
-  const hasConstraints = Boolean(
-    product ||
-      customer ||
-      plan ||
-      licenseId ||
-      machineId ||
-      isRevoked ||
-      (requiredFeatures && requiredFeatures.length > 0)
-  );
-
-  return {
-    product,
-    customer,
-    plan,
-    requiredFeatures,
-    licenseId,
-    machineId,
-    isRevoked,
-    hasConstraints,
-  };
+  const hasConstraints = Boolean(licenseId || isRevoked);
+  return { licenseId, isRevoked, hasConstraints };
 }
 
 /**
- * Assert that a license's metadata matches all verification constraints and is not revoked.
- *
- * @param {{ licenseId: string|null, metadata: { product: string|null, customer: string|null, plan: string|null, features: string[], machineId?: string|null }|null }} info
- * @param {ReturnType<typeof validateMetadataConstraints>} constraints
+ * Assert licenseId and revocation constraints match.
  */
-function assertMetadataMatches(info, constraints) {
+function assertVerificationConstraintsMatch(info, constraints) {
   if (!constraints.hasConstraints) {
     return;
   }
-
-  const meta = info.metadata || {
-    product: null,
-    customer: null,
-    plan: null,
-    features: [],
-    machineId: null,
-  };
 
   if (constraints.isRevoked && info.licenseId && constraints.isRevoked(info.licenseId)) {
     throw new LicenseMetadataError(`License "${info.licenseId}" has been revoked.`, {
@@ -753,53 +642,10 @@ function assertMetadataMatches(info, constraints) {
       { field: 'licenseId', expected: constraints.licenseId, actual: info.licenseId }
     );
   }
-
-  if (constraints.product && meta.product !== constraints.product) {
-    throw new LicenseMetadataError(
-      `License product mismatch: expected "${constraints.product}", received "${meta.product ?? 'none'}".`,
-      { field: 'product', expected: constraints.product, actual: meta.product }
-    );
-  }
-
-  if (constraints.customer && meta.customer !== constraints.customer) {
-    throw new LicenseMetadataError(
-      `License customer mismatch: expected "${constraints.customer}", received "${meta.customer ?? 'none'}".`,
-      { field: 'customer', expected: constraints.customer, actual: meta.customer }
-    );
-  }
-
-  if (constraints.machineId && meta.machineId !== constraints.machineId) {
-    throw new LicenseMetadataError(
-      `License machine binding mismatch: expected "${constraints.machineId}", received "${meta.machineId ?? 'none'}".`,
-      { field: 'machineId', expected: constraints.machineId, actual: meta.machineId }
-    );
-  }
-
-  if (constraints.plan && !constraints.plan.includes(meta.plan)) {
-    throw new LicenseMetadataError(
-      `License plan mismatch: expected one of [${constraints.plan.join(', ')}], received "${meta.plan ?? 'none'}".`,
-      { field: 'plan', expected: constraints.plan, actual: meta.plan }
-    );
-  }
-
-  if (constraints.requiredFeatures && constraints.requiredFeatures.length > 0) {
-    const featureSet = new Set(meta.features || []);
-    const missing = constraints.requiredFeatures.filter((f) => !featureSet.has(f));
-    if (missing.length > 0) {
-      throw new LicenseMetadataError(
-        `License is missing required feature(s): ${missing.join(', ')}.`,
-        { field: 'features', missing, actual: meta.features || [] }
-      );
-    }
-  }
 }
 
 /**
- * Resolve the current time in epoch milliseconds, supporting an optional
- * custom clock function, Date, or safe integer timestamp.
- *
- * @param {Date|number|(() => Date|number)|undefined} now
- * @returns {number}
+ * Resolve the current time in epoch milliseconds.
  */
 function resolveNow(now) {
   if (now === undefined || now === null) {
@@ -826,15 +672,19 @@ function resolveNow(now) {
 }
 
 module.exports = {
+  DEFAULT_INTERVAL_SECONDS,
   DEFAULT_INTERVAL_MS,
   MAX_INTERVAL_MS,
+  MAX_INTERVAL_SECONDS,
   DEFAULT_MAX_PAYLOAD_BYTES,
   MAX_ALLOWED_PAYLOAD_BYTES,
   DEFAULT_CLOCK_TOLERANCE_MS,
   MAX_JSON_DEPTH,
   STRICT_ISO_8601_REGEX,
+  APPLICATION_DATA_FIELDS,
   isPlainObject,
   validateOptionsObject,
+  assertAllowedOptionKeys,
   validateOptionalBoolean,
   validateData,
   validateSecret,
@@ -843,12 +693,12 @@ module.exports = {
   parseTimestamp,
   parseExpiry,
   validateLength,
-  validateInterval,
+  validateIntervalSeconds,
   validateMaxPayloadBytes,
   validateClockTolerance,
   validateLicenseId,
-  validateMetadataOptions,
-  validateMetadataConstraints,
-  assertMetadataMatches,
+  validateEnvelopeMetadataOptions,
+  validateVerificationConstraints,
+  assertVerificationConstraintsMatch,
   resolveNow,
 };

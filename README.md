@@ -1,28 +1,31 @@
-# kit-license
+# @okennyd/kisense
 
-A zero-dependency Node.js licensing SDK combining **Ed25519 digital signatures**, optional **AES-256-GCM confidential encryption** (32-byte keys or `scrypt`-hardened passphrases), strict recursive payload & metadata validation, clock-rollback detection, and periodic + deadline-driven expiration monitoring—represented in a canonical four-digit numeric group format.
+A zero-dependency Node.js and React licensing SDK combining **Ed25519 digital signatures**, optional **AES-256-GCM confidential encryption** (32-byte keys or `scrypt`-hardened passphrases), strict recursive payload validation, clock-rollback detection, and periodic + deadline-driven expiration monitoring—represented in a canonical four-digit numeric group format (`XXXX-XXXX-...`).
 
 ## 1. Installation and Compatibility
 
 ```bash
-npm install kit-license
+npm install @okennyd/kisense
 ```
 
-- **Node.js**: `>= 18.0.0` (tested on current Node.js LTS/Current releases using built-in `node:crypto`, `node:zlib`, `node:events`).
-- **React (optional)**: `>= 18.0.0` (declared as an optional peer dependency; only needed if importing `kit-license/react`).
+- **Node.js**: `>= 18.0.0` (uses built-in `node:crypto`, `node:zlib`, `node:events`).
+- **React (optional)**: `>= 18.0.0` (optional peer dependency; only needed if importing `@okennyd/kisense/react`).
 - **TypeScript**: `>= 5.0` (modular `.d.ts` / `.d.mts` declarations supporting `NodeNext` and `Bundler` module resolution).
 - **Dependencies**: Zero runtime dependencies.
 
-## 2. Key Generation, Storage, and Rotation
+## 2. Key Generation, Configuration, and Isolation
 
-`kit-license` v2 separates **signing** (private Ed25519 key, kept strictly on your issuing backend) from **verification** (public Ed25519 key, embedded in distributed client applications):
+`@okennyd/kisense` preserves strict **asymmetric Ed25519 security**:
+- **`privateKey`**: Kept strictly on your issuing server to sign licenses. Never distribute it in desktop apps or frontend bundles.
+- **`publicKey`**: Embedded in client applications to verify authenticity without being able to forge licenses.
+- **`encryptionKey`** (optional): Separate AES-256-GCM key used only when embedded payload `data` must also remain confidential.
 
 ```js
 const {
   generateKeyPair,
   derivePublicKey,
   generateEncryptionKey,
-} = require('kit-license');
+} = require('@okennyd/kisense');
 
 // Ed25519 signing/verification key pair ('pem' | 'der' | 'keyObject')
 const { publicKey, privateKey } = generateKeyPair();
@@ -31,12 +34,48 @@ const { publicKey, privateKey } = generateKeyPair();
 const encryptionKey = generateEncryptionKey();
 ```
 
+### Default Configuration (`configure()`)
+
+Configure default cryptographic keys once so you do not have to repeat them on every call. Configuration is validated upfront, and explicit function-level keys always override configured defaults:
+
+```js
+const license = require('@okennyd/kisense');
+
+license.configure({
+  publicKey,
+  encryptionKey, // optional
+});
+
+const status = license.verify(key);
+const payload = license.dcrypt(key);
+const watcher = license.watch(key, { interval: 30 }, async (nextStatus) => {
+  await persistLicenseState(nextStatus);
+});
+
+// Clear module-level defaults when needed (e.g. between tests)
+license.resetConfiguration();
+```
+
+### Multi-Tenant / Isolated Instances (`createLicenseClient()`)
+
+To avoid sharing module-level defaults across independent application instances or tenants, create an isolated client:
+
+```js
+const { createLicenseClient } = require('@okennyd/kisense');
+
+const tenantA = createLicenseClient({ publicKey: publicKeyA });
+const tenantB = createLicenseClient({ publicKey: publicKeyB });
+
+tenantA.verify(keyA); // Uses publicKeyA only; never leaks to global config or tenantB
+tenantB.verify(keyB);
+```
+
 ### Private-Key Storage & Operational Recommendations
 
-- **Never bundle `privateKey` in desktop applications, CLIs, or frontend bundles.** `kit-license` never automatically writes keys to disk.
+- **Never bundle `privateKey` in desktop applications, CLIs, or frontend bundles.** `@okennyd/kisense` never automatically writes keys to disk and rejects `configure({ privateKey })` in browser contexts.
 - Store production signing keys in environment-protected secret managers, OS key stores, KMS/HSM vaults, or files with restricted OS permissions (`0600`).
 - Maintain separate signing keys for development, staging, and production, and keep encrypted offline backups of production keys.
-- `kit-license` rejects passing a private key into `publicKey`, passing a public key or AES key into `privateKey`, non-Ed25519 asymmetric keys, and simultaneous `secret` + `encryptionKey`.
+- `@okennyd/kisense` rejects passing a private key into `publicKey`, passing a public key or AES key into `privateKey`, non-Ed25519 asymmetric keys, and simultaneous `secret` + `encryptionKey`.
 - **Memory zeroization caveat**: Derived AES `Buffer` keys are zero-filled (`Buffer.fill(0)`) immediately after one-shot operations and upon `watcher.updateKey()` / `watcher.destroy()`, but JavaScript/V8 string passphrases cannot be deterministically zeroized in memory. Prefer 32-byte `Buffer` keys (`generateEncryptionKey()`) where high memory hygiene matters.
 
 ### Signing-Key & Encryption-Key Rotation
@@ -50,30 +89,32 @@ const encryptionKey = generateEncryptionKey();
 - **Retiring a compromised signing key**: Remove the compromised key from `publicKeys`, ship the updated client, and re-issue affected licenses signed with the replacement key.
 - **Encryption-key rotation**: Re-encrypt renewed licenses with a fresh `encryptionKey` (or passphrase); each passphrase-encrypted v2 license uses a fresh 16-byte random `scrypt` salt and versioned KDF profile (`0x01`).
 
-## 3. License Generation
+## 3. License Generation (`generate`)
 
-`generate(data, options)` always returns a canonical four-digit numeric license string (`XXXX-XXXX-...`).
+`generate(data, options)` keeps **all application-specific information** (`product`, `customer`, `plan`, `features`, `machineId`, `seats`, `region`, `limits`, etc.) inside `data`, and keeps **only cryptographic and generation settings** inside `options`. Passing application-specific fields in `options` is rejected with `LicenseValidationError`.
 
 ```js
-const { generate } = require('kit-license');
+const { generate } = require('@okennyd/kisense');
 
 const key = generate(
-  { seats: 25, region: 'eu-west', limits: { projects: 100 } },
+  {
+    product: 'vensale',
+    customer: 'acme-corp',
+    plan: 'enterprise',
+    features: ['pos', 'sso', 'audit'],
+    machineId: 'device-fp-hash',
+    seats: 25,
+    region: 'eu-west',
+    limits: { projects: 100 },
+  },
   {
     privateKey,
     expiry: '2027-12-31T23:59:59Z', // Strict ISO-8601 with timezone, Date, or safe integer ms
     licenseId: 'lic-acme-001',      // Optional (defaults to random UUID v4)
     issuedAt: '2026-12-19T00:00:00Z', // Optional (defaults to current time; must be >= 0 and <= expiry)
-    product: 'my-desktop-app',
-    customer: 'acme-corp',
-    plan: 'enterprise',
-    features: ['sso', 'audit'],
-    machineId: 'device-fp-hash',    // Optional app-supplied identifier (see Machine-Binding Limitations)
-    keyId: 'key-2026-01',
-    // Optional AES-256-GCM encryption: 32-byte Buffer OR >=12-char passphrase
-    // encryptionKey,
-    // Optional formatting target (positive multiple of 4; never truncates)
-    // length: 400,
+    keyId: 'key-2026-01',           // Optional signing key ID for key rotation
+    // encryptionKey,               // Optional AES-256-GCM key: 32-byte Buffer OR >=12-char passphrase
+    // length: 400,                 // Optional formatting target (positive multiple of 4; never truncates)
     // strictLength: false,
     // allowPastExpiry: false,
   }
@@ -87,24 +128,24 @@ const key = generate(
 - **Rejected with `LicenseValidationError`**: circular references, nested `Date` instances, class instances (`Map`, `Set`, `RegExp`, `Buffer`, custom classes), `undefined` properties or sparse array holes, `NaN`/`Infinity`, `BigInt`, functions, symbols (values or keys), getter/setter accessors, and custom `toJSON` properties.
 - **Size limit**: `maxPayloadBytes` (default `65536` bytes; hard cap `1048576` bytes) is enforced against the **final versioned schema payload** (`{ v: 1, d: data }`) consistently on both generation and decompression.
 
-## 4. License Verification
+## 4. License Verification (`verify`)
 
-`verify(key, options)` validates all configuration options (plain options object, strict booleans, valid keys, valid `salt`, valid constraints) **before** touching the license key. Configuration errors throw synchronously; license defects return `{ valid: false, status: 'invalid', version, errorCode, reason }` (preserving detected `version: 1 | 2` whenever safely known).
+`verify(key, options?)` validates configuration before inspecting the key. Configuration errors throw synchronously; license defects return `{ valid: false, status: 'invalid', version, errorCode, reason }` (preserving detected `version: 1 | 2` whenever safely known).
 
 ```js
-const { verify } = require('kit-license');
+const { verify } = require('@okennyd/kisense');
 
-const status = verify(key, {
-  publicKey,
-  product: 'my-desktop-app',
-  plan: ['pro', 'enterprise'],
-  requiredFeatures: ['sso'],
-  machineId: 'device-fp-hash',
-  revokedLicenseIds: ['lic-compromised-99'], // Array, Set, or sync (id) => boolean
-  // encryptionKey, // Optional: also decrypt confidential v2 `data`
-  // now: () => trustedServerTimeMs(),
-});
+// Simple verification (or omit options after calling configure({ publicKey }))
+const result = verify(key, { publicKey });
+
+if (result.valid) {
+  console.log('Active license:', result.licenseId, result.data);
+  // Inspect application fields directly on result.data:
+  // result.data.product, result.data.plan, result.data.features, result.data.seats, ...
+}
 ```
+
+Optional verification settings include `publicKeys`, `encryptionKey`, `licenseId`, `revokedLicenseIds`, `now`, `clockToleranceMs`, `allowLegacyV1`, `length`, `strictLength`, and `maxPayloadBytes`.
 
 ### Revocation-List Contract
 
@@ -113,48 +154,55 @@ const status = verify(key, {
 
 ## 5. Data Recovery (`dcrypt`)
 
-`dcrypt(key, options)` verifies the license (and optional metadata/`checkExpiry` constraints), decrypts AES-256-GCM when encrypted, and returns the original plain object:
+`dcrypt(key, options?)` recovers the original application payload object:
 
 ```js
-const { dcrypt } = require('kit-license');
+const { dcrypt } = require('@okennyd/kisense');
 
-const data = dcrypt(key, { publicKey });
-const confidential = dcrypt(encryptedKey, {
+// Decrypt an encrypted v2 license directly with encryptionKey
+const confidential = dcrypt(encryptedKey, { encryptionKey });
+
+// Or authenticate Ed25519 signature + decrypt + enforce expiry
+const checked = dcrypt(encryptedKey, {
   publicKey,
   encryptionKey,
   checkExpiry: true,
 });
+
+// Recover payload from a signed-only (unencrypted) v2 license
+const signedData = dcrypt(signedKey, { publicKey });
 ```
+
+If `configure({ publicKey, encryptionKey })` has been called, `dcrypt(key)` uses the configured keys automatically. Note that when a default `publicKey` is configured, Ed25519 signature verification remains enforced unless explicitly overridden.
 
 ## 6. Synchronous vs. Asynchronous APIs
 
-When using passphrase-based AES-256-GCM encryption (`scrypt`), synchronous calls (`generate`, `verify`, `dcrypt`) run `crypto.scryptSync` on the main thread. For Node.js servers handling concurrent requests, use the non-blocking async variants:
+All core operations have consistent asynchronous counterparts (`generateAsync`, `verifyAsync`, `dcryptAsync`) that use non-blocking `crypto.scrypt` when passphrase encryption is enabled—ideal for Node.js servers handling concurrent requests:
 
 ```js
-const { generateAsync, verifyAsync, dcryptAsync } = require('kit-license');
+const { generateAsync, verifyAsync, dcryptAsync } = require('@okennyd/kisense');
 
-const key = await generateAsync(data, { privateKey, encryptionKey: 'server-passphrase-2026' });
+const key = await generateAsync(
+  { product: 'cloud-api', seats: 50 },
+  { privateKey, encryptionKey: 'server-passphrase-2026', expiry: '2028-01-01T00:00:00Z' }
+);
 const result = await verifyAsync(key, { publicKey, encryptionKey: 'server-passphrase-2026' });
-const recovered = await dcryptAsync(key, { publicKey, encryptionKey: 'server-passphrase-2026' });
+const recovered = await dcryptAsync(key, { encryptionKey: 'server-passphrase-2026' });
 ```
 
-## 7. Watcher Configuration, Renewals, and Error Handling
+## 7. License Watcher (`watch`)
 
-`watch(key, options, callback?)` validates immediately, runs periodic checks at integer `options.interval` ms (default `1000`), and schedules a **direct expiration timeout** for `expiresAt` so expiry triggers promptly even with long polling intervals. For passphrase-encrypted v2 keys, the watcher maintains an instance-scoped derived key cache that is zero-filled and cleared on `updateKey()` and `destroy()`.
+`watch(key, options?, callback?)` validates immediately, runs periodic checks at `options.interval` **seconds** (default `1` second = `1000` ms, converted to milliseconds internally), and schedules a **direct expiration timeout** for `expiresAt` so expiry triggers promptly even with long intervals.
 
 ```js
-const { watch } = require('kit-license');
+const { configure, watch } = require('@okennyd/kisense');
+
+configure({ publicKey });
 
 const watcher = watch(
   key,
   {
-    publicKey,
-    product: 'my-desktop-app',
-    interval: 30_000,
-    now: () => Date.now(), // Must be a function (static Dates/timestamps are rejected)
-    onError: async (err) => {
-      await logWatcherError(err); // Both sync and async onError handlers are safely contained
-    },
+    interval: 30, // 30 seconds (watcher.interval === 30, watcher.intervalMs === 30000)
   },
   async (status, w) => {
     await persistLicenseState(status);
@@ -167,11 +215,14 @@ watcher.on('expired', (status) => console.log('Expired at:', status.expiry));
 watcher.on('invalid', (status) => console.log('Invalid:', status.errorCode, status.reason));
 watcher.on('change', (next, prev) => console.log('Changed:', prev?.status, '->', next.status));
 watcher.on('error', (err) => console.error('Internal/callback/listener error:', err));
+
+// Stop or permanently destroy monitoring when shutting down
+watcher.destroy();
 ```
 
-- **Renewal behavior**: Calling `watcher.updateKey(newKey)` while running or stopped validates `newKey`, re-checks immediately, and—when transitioning from one valid license to another valid license with a new `licenseId`, `expiresAt`, or metadata—emits `'renewed'` and `'change'` (and invokes `callback`) **without** emitting a duplicate `'valid'` event. If running, the direct expiration timer is rescheduled; if stopped, timers remain stopped.
+- **Renewal behavior**: Calling `watcher.updateKey(newKey)` while running or stopped validates `newKey`, re-checks immediately, and—when transitioning from one valid license to another valid license with a new `licenseId`, `expiresAt`, or payload/metadata—emits `'renewed'` and `'change'` (and invokes `callback`) **without** emitting a duplicate `'valid'` event.
 - **Error isolation & stale status**: Throwing or rejecting callbacks, event listeners, and `onError` handlers never terminate monitoring or crash Node.js when no `'error'` listener is attached. Inspect `watcher.lastCheckFailed`, `watcher.lastCheckSucceeded`, `watcher.statusStale`, `watcher.lastError`, `watcher.lastCheckedAt`, and `watcher.getLastValidStatus()` to distinguish internal check failures from license invalidity.
-- **Cleanup**: `watcher.stop()` pauses timers (idempotent); `watcher.destroy()` permanently stops timers, zero-fills cached derived keys, releases callbacks, and removes all listeners.
+- **Cleanup**: `watcher.stop()` pauses timers (idempotent); `watcher.destroy()` permanently stops timers, zero-fills instance-scoped cached derived keys, releases callbacks, and removes all listeners.
 
 ## 8. Expiry and Clock Manipulation Limitations
 
@@ -188,38 +239,37 @@ Licenses use canonical four-digit hyphen-separated ASCII groups (`XXXX-XXXX-XXXX
 
 ## 10. Security Architecture & Honest Guarantees
 
-- **Strict Verify-Before-Parse**: `verifyAndUnpackV2Envelope()` verifies the 64-byte Ed25519 signature over raw envelope bytes against a bounded set of trusted public keys (`<= 32`) **before** parsing any header fields, JSON metadata, or compressed body bytes. After signature verification, it validates strict UTF-8, timestamp ranges (`expiry >= issuedAt`), strict metadata schema (rejecting malformed types/unknown keys), exact `padLen` trailing-byte boundaries, and confirms that any signed `keyId` matches the verified key map entry.
+- **Strict Verify-Before-Parse**: `verifyAndUnpackV2Envelope()` verifies the 64-byte Ed25519 signature over raw envelope bytes against a bounded set of trusted public keys (`<= 32`) **before** parsing any header fields, metadata JSON, or compressed body bytes. After signature verification, it validates strict UTF-8, timestamp ranges (`expiry >= issuedAt`), strict header schema, exact `padLen` trailing-byte boundaries, and confirms that any signed `keyId` matches the verified key map entry.
 - **Envelope & Payload Versioning**: Envelope version `0x02` (v2) wraps versioned JSON schema `{ v: 1, d: data }`, with optional AES-256-GCM encryption (`keyMode 0x00` raw 32-byte key + HKDF; `keyMode 0x01` + `kdfProfile 0x01` scrypt `N=16384, r=8, p=1, maxmem=32 MiB`) and signed-header AAD.
-- **Machine-Binding Limitations**: `machineId` is a signed metadata string comparison against an identifier supplied by your application. `kit-license` does **not** automatically fingerprint hardware; hardware-level binding requires an external device-identity strategy and a reactivation workflow for legitimate hardware changes.
-- **Offline vs. Online Licensing**: Offline Ed25519 verification guarantees cryptographic authenticity and integrity against key forgery. Commercial deployments requiring real-time revocation, activation seat caps, or strong clock-rollback resistance should combine `kit-license` with online server checks (`now`, `revokedLicenseIds`).
+- **Machine-Binding Limitations**: If you store a `machineId` inside `data`, compare it against your application's own device-identity provider after verification. `@okennyd/kisense` does **not** automatically fingerprint hardware.
+- **Offline vs. Online Licensing**: Offline Ed25519 verification guarantees cryptographic authenticity and integrity against key forgery. Commercial deployments requiring real-time revocation, activation seat caps, or strong clock-rollback resistance should combine `@okennyd/kisense` with online server checks (`now`, `revokedLicenseIds`, or `verifyUrl`).
 
 ## 11. Error Codes
 
 All custom errors extend `LicenseError` and expose `.code` and optional `.details`:
 `LicenseValidationError`, `LicenseKeyError`, `LicenseFormatError`, `LicenseLengthError`, `LicenseVersionError`, `LicenseSignatureError`, `LicenseDecryptionError`, `LicenseMetadataError`, `LicenseClockError`, `LicenseExpiredError`.
 
-## 12. Migration from v1 to v2
+## 12. Backward Compatibility (Legacy v1 & Earlier v2 Envelopes)
 
-1. **Dual-accept period**: Keep default `allowLegacyV1: true` during transition so legacy v1 symmetric keys (`secret`) still verify while new licenses use v2 Ed25519 (`privateKey`/`publicKey`).
-2. **Re-issue in v2**: Move issuing backends from `{ secret }` to `{ privateKey, product, ... }`.
-3. **Disable v1**: Remove `secret` from clients and set `allowLegacyV1: false` (rejects v1 keys with `LicenseVersionError`).
+- **Legacy v1 symmetric licenses** (`secret`) remain supported by default (`allowLegacyV1: true`) in Node.js for smooth migration. Set `allowLegacyV1: false` to enforce Ed25519-signed v2 licenses exclusively.
+- **Pre-existing v2 envelopes** containing signed header metadata fields remain fully verifiable in both Node.js `verify()` and browser `verifyBrowser()`.
 
-## 13. React Integration (`kit-license/react`)
+## 13. React Integration (`@okennyd/kisense/react`)
 
-`kit-license` ships an optional, browser-native React integration layer at `kit-license/react`. It uses Web Crypto API (`Ed25519`) and `DecompressionStream('deflate-raw')` with **zero Node.js built-ins** and **zero React requirement** for Node-only users.
+`@okennyd/kisense` ships an optional, browser-native React integration layer at `@okennyd/kisense/react`. It uses Web Crypto API (`Ed25519`) and `DecompressionStream('deflate-raw')` with **zero Node.js built-ins** and **zero React requirement** for Node-only users.
 
 ### Installing React (Optional Peer Dependency)
 
 ```bash
-npm install kit-license react
+npm install @okennyd/kisense react
 ```
 
-Core Node.js users who only import `kit-license` do **not** need to install `react`.
+Core Node.js users who only import `@okennyd/kisense` do **not** need to install `react`.
 
 ### Basic `<LicenseGuard>` Usage
 
 ```jsx
-import { LicenseGuard } from 'kit-license/react';
+import { LicenseGuard } from '@okennyd/kisense/react';
 
 const PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 ...
@@ -229,13 +279,9 @@ export function App({ licenseKey }) {
   return (
     <LicenseGuard
       license={licenseKey}
-      options={{
-        publicKey: PUBLIC_KEY,
-        product: 'vensale',
-        requiredFeatures: ['pos'],
-      }}
+      options={{ publicKey: PUBLIC_KEY }}
       redirectTo="/license-status"
-      checkInterval={30_000}
+      checkInterval={30} // 30 seconds
       fallback={<p>Verifying license...</p>}
       errorFallback={(err) => <p>License verification unavailable: {err.message}</p>}
       onStatusChange={(status, prev) => console.log('Status:', prev?.status, '->', status.status)}
@@ -248,13 +294,15 @@ export function App({ licenseKey }) {
 }
 ```
 
+You can also call `configure({ publicKey: PUBLIC_KEY })` from `@okennyd/kisense/react` once at startup and omit `options` on `<LicenseGuard>`, `useLicense`, `verifyBrowser`, and `watchBrowser`.
+
 ### How `<LicenseGuard>` Props Work Together
 
 | Prop | Behavior |
 | --- | --- |
 | `license` | Numeric v2 license key. Changing this prop cancels in-flight checks and immediately verifies the replacement key without restarting the app. |
-| `options` | Verification configuration (`publicKey` / `publicKeys`, `product`, `customer`, `plan`, `requiredFeatures`, `machineId`, `licenseId`, `revokedLicenseIds`, or `verifyUrl` / `verifier`). |
-| `checkInterval` | Periodic recheck interval in ms (default `1000`). A direct expiration timeout is also scheduled for `expiresAt`. |
+| `options` | Optional verification configuration (`publicKey` / `publicKeys`, `licenseId`, `revokedLicenseIds`, or `verifyUrl` / `verifier`). Uses browser `configure()` defaults when omitted. |
+| `checkInterval` | Periodic recheck interval in **seconds** (default `1`). A direct expiration timeout is also scheduled for `expiresAt`. |
 | `fallback` | Shown while initial verification is pending (and during SSR). Protected `children` are never flashed before verification succeeds. |
 | `redirectTo` | Redirects when the license is `expired` or `invalid` (automatically skipped if already on `redirectTo` to prevent redirect loops). |
 | `invalidFallback` | Optional `ReactNode` or `(status) => ReactNode` rendered when the license is `expired` or `invalid`. Omit `redirectTo` to display an inline status UI without redirecting. |
@@ -267,13 +315,13 @@ export function App({ licenseKey }) {
 ### Inline Status UI Without Redirects (`invalidFallback`)
 
 ```jsx
-import { LicenseGuard } from 'kit-license/react';
+import { LicenseGuard } from '@okennyd/kisense/react';
 
 export function ProtectedWorkspace({ licenseKey, publicKey }) {
   return (
     <LicenseGuard
       license={licenseKey}
-      options={{ publicKey, product: 'vensale' }}
+      options={{ publicKey }}
       invalidFallback={(status) => (
         <div role="alert">
           <h2>{status.expired ? 'License Expired' : 'Invalid License'}</h2>
@@ -298,7 +346,7 @@ export function ProtectedWorkspace({ licenseKey, publicKey }) {
 
 ```jsx
 import { useNavigate, useLocation } from 'react-router-dom';
-import { LicenseGuard } from 'kit-license/react';
+import { LicenseGuard } from '@okennyd/kisense/react';
 
 export function RoutedLicenseGuard({ licenseKey, publicKey, children }) {
   const navigate = useNavigate();
@@ -307,7 +355,7 @@ export function RoutedLicenseGuard({ licenseKey, publicKey, children }) {
   return (
     <LicenseGuard
       license={licenseKey}
-      options={{ publicKey, product: 'vensale' }}
+      options={{ publicKey }}
       redirectTo="/license-status"
       navigate={(to, status) => navigate(to, { replace: true, state: { status } })}
       getCurrentPath={() => location.pathname}
@@ -320,13 +368,13 @@ export function RoutedLicenseGuard({ licenseKey, publicKey, children }) {
 
 ### Next.js App Router Integration
 
-`kit-license/react` includes `'use client'` and guards browser globals for SSR hydration safety:
+`@okennyd/kisense/react` includes `'use client'` and guards browser globals for SSR hydration safety:
 
 ```tsx
 'use client';
 
 import { useRouter, usePathname } from 'next/navigation';
-import { LicenseGuard } from 'kit-license/react';
+import { LicenseGuard } from '@okennyd/kisense/react';
 
 export function NextLicenseGuard({
   licenseKey,
@@ -343,7 +391,7 @@ export function NextLicenseGuard({
   return (
     <LicenseGuard
       license={licenseKey}
-      options={{ publicKey, product: 'vensale' }}
+      options={{ publicKey }}
       redirectTo="/license-status"
       navigate={(to) => router.replace(to)}
       getCurrentPath={() => pathname}
@@ -359,14 +407,13 @@ export function NextLicenseGuard({
 
 ```jsx
 import { useState } from 'react';
-import { useLicense } from 'kit-license/react';
+import { useLicense } from '@okennyd/kisense/react';
 
 export function LicensePanel({ initialKey, publicKey }) {
   const [licenseKey, setLicenseKey] = useState(initialKey);
   const { valid, expired, invalid, loading, status, error, recheck } = useLicense(licenseKey, {
     publicKey,
-    product: 'vensale',
-    checkInterval: 30_000,
+    checkInterval: 30, // seconds
     onRenewed: (next) => console.log('Applied renewed license:', next.licenseId),
   });
 
@@ -407,16 +454,18 @@ Use backend verification when you need centralized revocation, activation counts
 ### Direct Browser Utilities (`verifyBrowser` and `watchBrowser`)
 
 ```js
-import { verifyBrowser, watchBrowser } from 'kit-license/react';
+import { configure, verifyBrowser, watchBrowser } from '@okennyd/kisense/react';
 
-const result = await verifyBrowser(licenseKey, { publicKey, product: 'vensale' });
-const watcher = watchBrowser(licenseKey, { publicKey, product: 'vensale', interval: 15_000 });
+configure({ publicKey });
+
+const result = await verifyBrowser(licenseKey);
+const watcher = watchBrowser(licenseKey, { interval: 15 }); // 15 seconds
 watcher.on('expired', (status) => console.log('Expired:', status.expiry));
 watcher.on('renewed', (next, prev) => console.log('Renewed:', prev.licenseId, '->', next.licenseId));
 watcher.destroy();
 ```
 
-### Browser Compatibility & Node.js vs. Browser Verification
+### Browser Compatibility & Security Boundary
 
 - **Minimum browser versions** (requires Web Crypto `Ed25519` and `DecompressionStream('deflate-raw')` in a secure context `https://` or `localhost`):
   - **Chrome / Edge**: `>= 113`
@@ -424,23 +473,24 @@ watcher.destroy();
   - **Firefox**: `>= 129`
   - **Node.js**: `>= 18`
 - In unsupported environments where `crypto.subtle` or `DecompressionStream` is unavailable, `verifyBrowser()` rejects with `BrowserLicenseError` (`code: 'LICENSE_CRYPTO_UNAVAILABLE'`), which `LicenseGuard` routes to `onError` / `errorFallback` rather than misreporting the license as expired.
-- **Security boundary**: Browser verification accepts **Ed25519 public keys only**—passing `privateKey` or legacy symmetric `secret` throws `LICENSE_KEY_ERROR`. Signed+encrypted v2 licenses verify authenticity, metadata, and expiration in the browser (`valid: true, encrypted: true, data: null`) without exposing decryption keys to frontend bundles.
+- **Security boundary**: Browser verification accepts **Ed25519 public keys only**—passing `privateKey`, legacy symmetric `secret`, or `encryptionKey` throws `LICENSE_KEY_ERROR`. Signed+encrypted v2 licenses verify authenticity and expiration in the browser (`valid: true, encrypted: true, data: null`) without exposing decryption keys to frontend bundles.
 
 ## 14. CommonJS, ESM, and TypeScript IntelliSense
 
 ### CommonJS
 ```js
-const { generate, verify, dcrypt, watch, generateKeyPair } = require('kit-license');
+const { configure, generate, verify, dcrypt, watch, generateKeyPair } = require('@okennyd/kisense');
 ```
 
 ### ES Modules
 ```js
-import license, { generate, verify, dcrypt, watch, generateKeyPair } from 'kit-license';
+import license, { configure, generate, verify, dcrypt, watch, generateKeyPair } from '@okennyd/kisense';
 ```
 
 ### TypeScript (`>= 5.0`)
 ```ts
 import {
+  configure,
   generate,
   verify,
   dcrypt,
@@ -448,30 +498,29 @@ import {
   generateKeyPair,
   type LicenseData,
   type LicenseResult,
-} from 'kit-license';
+} from '@okennyd/kisense';
 
 interface MyLicenseData extends LicenseData {
+  product: string;
   customer: string;
   seats: number;
   plan: string;
 }
 
 const { publicKey, privateKey } = generateKeyPair();
+configure({ publicKey });
+
 const key = generate<MyLicenseData>(
-  { customer: 'Acme', seats: 10, plan: 'pro' },
-  { privateKey, product: 'acme-cli', expiry: '2028-01-01T00:00:00Z' }
+  { product: 'acme-cli', customer: 'Acme', seats: 10, plan: 'pro' },
+  { privateKey, expiry: '2028-01-01T00:00:00Z' }
 );
 
-const result: LicenseResult<MyLicenseData> = verify<MyLicenseData>(key, {
-  publicKey,
-  product: 'acme-cli',
-});
-
+const result: LicenseResult<MyLicenseData> = verify<MyLicenseData>(key);
 if (result.valid) {
   console.log('Seats:', result.data?.seats);
 }
 
-const watcher = watch<MyLicenseData>(key, { publicKey, interval: 5000 });
+const watcher = watch<MyLicenseData>(key, { interval: 30 });
 watcher.on('renewed', (next, prev) => console.log(prev.licenseId, '->', next.licenseId));
 watcher.destroy();
 ```

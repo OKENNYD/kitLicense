@@ -22,7 +22,7 @@ const {
   encodeNumericLicense,
 } = require('./utils/formatter');
 const {
-  validateOptionsObject,
+  assertAllowedOptionKeys,
   validateOptionalBoolean,
   validateData,
   resolveOptionalEncryptionKey,
@@ -31,18 +31,31 @@ const {
   validateLength,
   validateMaxPayloadBytes,
   validateLicenseId,
-  validateMetadataOptions,
+  validateEnvelopeMetadataOptions,
   resolveNow,
 } = require('./utils/validation');
+const { mergeWithConfig, getDefaultConfig } = require('./config');
 const { LicenseValidationError, LicenseLengthError } = require('./errors');
+
+const GENERATE_ALLOWED_OPTIONS = new Set([
+  'privateKey',
+  'encryptionKey',
+  'secret',
+  'expiry',
+  'licenseId',
+  'issuedAt',
+  'keyId',
+  'length',
+  'strictLength',
+  'allowPastExpiry',
+  'salt',
+  'maxPayloadBytes',
+  'now',
+  'version',
+]);
 
 /**
  * Compute padding bytes to satisfy `length` without ever truncating payload bytes.
- *
- * @param {number} minEnvelopeBytes
- * @param {number|null} targetLength
- * @param {boolean} strictLength
- * @returns {number}
  */
 function computePaddingBytes(minEnvelopeBytes, targetLength, strictLength) {
   if (targetLength === null) {
@@ -71,12 +84,15 @@ function computePaddingBytes(minEnvelopeBytes, targetLength, strictLength) {
 /**
  * Validate and prepare shared inputs for both `generate()` and `generateAsync()`.
  *
- * @param {object} data
- * @param {object} options
+ * All application-specific fields (product, customer, plan, features, machineId, seats, etc.)
+ * belong in `data`; `options` accepts only cryptographic and generation settings.
  */
-function prepareGeneration(data, options) {
+function prepareGeneration(data, options, baseConfig) {
   validateData(data);
-  const opts = validateOptionsObject(options);
+
+  // Merge configured defaults with explicit options (explicit overrides configured)
+  const opts = mergeWithConfig(baseConfig, options, GENERATE_ALLOWED_OPTIONS);
+  assertAllowedOptionKeys(opts, GENERATE_ALLOWED_OPTIONS, 'generate()');
 
   validateSalt(opts.salt);
   const expiryMs = parseExpiry(opts.expiry);
@@ -134,7 +150,7 @@ function prepareGeneration(data, options) {
       }
     }
 
-    const metadata = validateMetadataOptions(opts);
+    const metadata = validateEnvelopeMetadataOptions(opts);
     const parts = buildV2Parts({
       data,
       licenseId,
@@ -167,18 +183,11 @@ function prepareGeneration(data, options) {
   }
 
   const hasV2OnlyFields =
-    opts.licenseId !== undefined ||
-    opts.issuedAt !== undefined ||
-    opts.product !== undefined ||
-    opts.customer !== undefined ||
-    opts.plan !== undefined ||
-    opts.features !== undefined ||
-    opts.machineId !== undefined ||
-    opts.keyId !== undefined;
+    opts.licenseId !== undefined || opts.issuedAt !== undefined || opts.keyId !== undefined;
 
   if (hasV2OnlyFields) {
     throw new LicenseValidationError(
-      'Options "licenseId", "issuedAt", "product", "customer", "plan", "features", "machineId", and "keyId" require a v2 signed license (provide options.privateKey).'
+      'Options "licenseId", "issuedAt", and "keyId" require a v2 signed license (provide options.privateKey).'
     );
   }
 
@@ -195,15 +204,8 @@ function prepareGeneration(data, options) {
   };
 }
 
-/**
- * Synchronously generate a formatted numeric license key.
- *
- * @param {object} data Plain JSON-compatible object to embed in the license.
- * @param {object} options
- * @returns {string} Hyphen-separated 4-digit numeric license key.
- */
-function generate(data, options) {
-  const prepared = prepareGeneration(data, options);
+function generateWithConfig(data, options, baseConfig) {
+  const prepared = prepareGeneration(data, options, baseConfig);
 
   if (prepared.useV2) {
     const envelope = finalizeAndSignV2Envelope(
@@ -221,16 +223,8 @@ function generate(data, options) {
   return encodeNumericLicense(envelope);
 }
 
-/**
- * Asynchronously generate a formatted numeric license key using non-blocking scrypt
- * when passphrase-based confidential payload encryption is used.
- *
- * @param {object} data Plain JSON-compatible object to embed in the license.
- * @param {object} options
- * @returns {Promise<string>}
- */
-async function generateAsync(data, options) {
-  const prepared = prepareGeneration(data, options);
+async function generateAsyncWithConfig(data, options, baseConfig) {
+  const prepared = prepareGeneration(data, options, baseConfig);
 
   if (prepared.useV2) {
     const envelope = await finalizeAndSignV2EnvelopeAsync(
@@ -248,7 +242,33 @@ async function generateAsync(data, options) {
   return encodeNumericLicense(envelope);
 }
 
+/**
+ * Synchronously generate a formatted numeric license key.
+ *
+ * @param {object} data Plain JSON-compatible object containing all application license data.
+ * @param {object} [options] Cryptographic and generation configuration.
+ * @returns {string} Hyphen-separated 4-digit numeric license key.
+ */
+function generate(data, options) {
+  return generateWithConfig(data, options, getDefaultConfig());
+}
+
+/**
+ * Asynchronously generate a formatted numeric license key using non-blocking scrypt
+ * when passphrase-based confidential payload encryption is used.
+ *
+ * @param {object} data Plain JSON-compatible object containing all application license data.
+ * @param {object} [options] Cryptographic and generation configuration.
+ * @returns {Promise<string>}
+ */
+async function generateAsync(data, options) {
+  return generateAsyncWithConfig(data, options, getDefaultConfig());
+}
+
 module.exports = {
+  GENERATE_ALLOWED_OPTIONS,
   generate,
   generateAsync,
+  generateWithConfig,
+  generateAsyncWithConfig,
 };

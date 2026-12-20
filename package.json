@@ -1,6 +1,6 @@
 {
   "name": "@okennyd/kisense",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Ed25519-signed and optionally AES-256-GCM encrypted numeric license SDK with metadata verification, clock-rollback detection, and periodic expiration monitoring for Node.js.",
   "main": "./src/index.js",
   "module": "./src/index.mjs",

@@ -43,14 +43,21 @@ describe('dcrypt()', () => {
       assert.deepEqual(dcrypt(key, { publicKey }), payload);
     });
 
-    it('recovers original JSON object from encrypted v2 licenses using publicKey + encryptionKey', () => {
+    it('recovers original JSON object from encrypted v2 licenses with encryptionKey alone or publicKey + encryptionKey', () => {
       const payload = { apiKey: 'hidden-value', tier: 'enterprise' };
       const key = generate(payload, { privateKey, encryptionKey: 'enc-passphrase' });
 
       // Missing encryptionKey throws LicenseKeyError
       assert.throws(() => dcrypt(key, { publicKey }), LicenseKeyError);
 
-      // Wrong encryptionKey throws LicenseDecryptionError
+      // Simplified API: encryptionKey alone decrypts and authenticates via AES-256-GCM AAD
+      assert.deepEqual(dcrypt(key, { encryptionKey: 'enc-passphrase' }), payload);
+      assert.throws(
+        () => dcrypt(key, { encryptionKey: 'wrong-passphrase' }),
+        LicenseDecryptionError
+      );
+
+      // Wrong encryptionKey with publicKey throws LicenseDecryptionError
       assert.throws(
         () => dcrypt(key, { publicKey, encryptionKey: 'wrong-passphrase' }),
         LicenseDecryptionError
@@ -62,8 +69,12 @@ describe('dcrypt()', () => {
         LicenseSignatureError
       );
 
-      // Correct keys recover payload
+      // Both keys recover payload
       assert.deepEqual(dcrypt(key, { publicKey, encryptionKey: 'enc-passphrase' }), payload);
+
+      // Signed-only (unencrypted) v2 still requires publicKey
+      const plainKey = generate(payload, { privateKey });
+      assert.throws(() => dcrypt(plainKey, { encryptionKey: 'enc-passphrase' }), LicenseKeyError);
     });
 
     it('supports optional expiry and clock rollback enforcement via checkExpiry=true', () => {

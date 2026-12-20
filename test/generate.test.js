@@ -39,43 +39,38 @@ describe('generate()', () => {
       assert.deepEqual(v1.data, { seats: 10 });
     });
 
-    it('embeds product, customer, plan, features, keyId, custom licenseId, and issuedAt metadata', () => {
+    it('embeds application metadata in data alongside cryptographic options (licenseId, issuedAt, expiry, keyId)', () => {
       const issuedAt = '2026-12-01T00:00:00.000Z';
       const expiry = '2028-12-01T00:00:00.000Z';
-      const key = generate(
-        { seats: 50 },
-        {
-          privateKey,
-          licenseId: 'lic-acme-001',
-          issuedAt,
-          expiry,
-          product: 'kit-studio',
-          customer: 'acme-corp',
-          plan: 'enterprise',
-          features: ['sso', 'audit', 'sso'], // deduplicated
-          machineId: 'device-fp-8899',
-          keyId: 'key-2026-q4',
-        }
-      );
+      const data = {
+        product: 'kit-studio',
+        customer: 'acme-corp',
+        plan: 'enterprise',
+        features: ['sso', 'audit'],
+        machineId: 'device-fp-8899',
+        seats: 50,
+        region: 'eu-west',
+        limits: { projects: 100 },
+      };
+      const key = generate(data, {
+        privateKey,
+        licenseId: 'lic-acme-001',
+        issuedAt,
+        expiry,
+        keyId: 'key-2026-q4',
+      });
 
       const result = verify(key, { publicKey, now: Date.parse('2027-01-01T00:00:00.000Z') });
       assert.equal(result.valid, true);
       assert.equal(result.licenseId, 'lic-acme-001');
       assert.equal(result.issuedAt, issuedAt);
       assert.equal(result.expiry, expiry);
-      assert.deepEqual(result.metadata, {
-        product: 'kit-studio',
-        customer: 'acme-corp',
-        plan: 'enterprise',
-        features: ['sso', 'audit'],
-        keyId: 'key-2026-q4',
-        machineId: 'device-fp-8899',
-      });
-      assert.deepEqual(result.data, { seats: 50 });
+      assert.equal(result.metadata.keyId, 'key-2026-q4');
+      assert.deepEqual(result.data, data);
     });
 
     it('supports signed + AES-256-GCM encrypted payloads with both 32-byte keys and scrypt passphrases', () => {
-      const data = { secretConfig: 'top-secret-token', seats: 100 };
+      const data = { product: 'vault-pro', secretConfig: 'top-secret-token', seats: 100 };
 
       // 1. 32-byte random Buffer key from generateEncryptionKey()
       const aesKey = generateEncryptionKey();
@@ -83,27 +78,29 @@ describe('generate()', () => {
       const keyRaw = generate(data, {
         privateKey,
         encryptionKey: aesKey,
-        product: 'vault-pro',
         expiry: '2029-01-01T00:00:00Z',
       });
       assert.match(keyRaw, GROUPED_NUMERIC_REGEX);
 
-      // Verifying with only publicKey validates authenticity & metadata without exposing data
-      const publicOnly = verify(keyRaw, { publicKey, product: 'vault-pro' });
+      // Verifying with only publicKey validates authenticity without exposing encrypted data
+      const publicOnly = verify(keyRaw, { publicKey });
       assert.equal(publicOnly.valid, true);
       assert.equal(publicOnly.encrypted, true);
       assert.equal(publicOnly.data, null);
-      assert.equal(publicOnly.metadata.product, 'vault-pro');
 
-      // Recovering data requires both publicKey and encryptionKey
+      // Recovering data works with encryptionKey alone or with publicKey + encryptionKey
+      assert.deepEqual(dcrypt(keyRaw, { encryptionKey: aesKey }), data);
       assert.deepEqual(dcrypt(keyRaw, { publicKey, encryptionKey: aesKey }), data);
 
       // 2. Passphrase string hardened with scrypt + unique random salt
       const keyPass = generate(data, {
         privateKey,
         encryptionKey: 'confidential-passphrase-2026',
-        product: 'vault-pro',
       });
+      assert.deepEqual(
+        dcrypt(keyPass, { encryptionKey: 'confidential-passphrase-2026' }),
+        data
+      );
       assert.deepEqual(
         dcrypt(keyPass, { publicKey, encryptionKey: 'confidential-passphrase-2026' }),
         data
@@ -200,8 +197,8 @@ describe('generate()', () => {
       const key1 = generate(data, options);
       const key2 = generate(data, options);
       assert.notEqual(key1, key2);
-      assert.deepEqual(dcrypt(key1, options), data);
-      assert.deepEqual(dcrypt(key2, options), data);
+      assert.deepEqual(dcrypt(key1, { secret }), data);
+      assert.deepEqual(dcrypt(key2, { secret }), data);
     });
 
     it('supports Buffer secrets, custom salts, and Date/ISO/ms expiries', () => {
@@ -251,8 +248,11 @@ describe('generate()', () => {
       assert.throws(() => generate({ a: 1 }, { privateKey, length: 25 }), LicenseValidationError);
       assert.throws(() => generate({ a: 1 }, { privateKey, length: 0 }), LicenseValidationError);
       assert.throws(() => generate({ a: 1 }, { privateKey, version: 3 }), LicenseValidationError);
-      assert.throws(() => generate({ a: 1 }, { privateKey, features: 'not-array' }), LicenseValidationError);
-      assert.throws(() => generate({ a: 1 }, { privateKey, product: '' }), LicenseValidationError);
+      assert.throws(() => generate({ a: 1 }, { privateKey, features: ['sso'] }), LicenseValidationError);
+      assert.throws(() => generate({ a: 1 }, { privateKey, product: 'app-a' }), LicenseValidationError);
+      assert.throws(() => generate({ a: 1 }, { privateKey, customer: 'acme' }), LicenseValidationError);
+      assert.throws(() => generate({ a: 1 }, { privateKey, plan: 'pro' }), LicenseValidationError);
+      assert.throws(() => generate({ a: 1 }, { privateKey, seats: 10 }), LicenseValidationError);
 
       // Strict expiry validation: out-of-range timestamps, non-integers, non-ISO strings, impossible dates
       assert.throws(() => generate({ a: 1 }, { privateKey, expiry: 9e15 }), LicenseValidationError);

@@ -21,7 +21,7 @@ export type ClockSource = Date | number | ClockFunction;
 export type Ed25519KeyInput = string | Buffer | KeyObject;
 
 /**
- * Multiple Ed25519 public keys for zero-downtime key rotation:
+ * Multiple Ed25519 public keys for zero-downtime key rotation (max 32 keys):
  * - An array of public keys (tried in order), or
  * - A `{ [keyId]: publicKey }` map matched against the license's signed `keyId`.
  */
@@ -48,19 +48,48 @@ export interface GenerateKeyPairOptions<F extends KeyFormat = 'pem'> {
 }
 
 /**
+ * Configuration object accepted by {@link configure} and {@link createLicenseClient}.
+ *
+ * Explicit function-level options always override configured defaults.
+ * Keep `privateKey` strictly server-side; never configure it in browser environments.
+ */
+export interface LicenseConfig {
+  /** Default Ed25519 private signing key for `generate()` / `generateAsync()`. Server-side only. */
+  privateKey?: Ed25519KeyInput;
+  /** Default Ed25519 public verification key for `verify()`, `dcrypt()`, and `watch()`. */
+  publicKey?: Ed25519KeyInput;
+  /** Default collection of Ed25519 public keys for zero-downtime key rotation (max 32 keys). */
+  publicKeys?: PublicKeyCollection;
+  /** Default AES-256-GCM encryption key (32-byte `Buffer` or `>= 12`-char passphrase). */
+  encryptionKey?: string | Buffer;
+  /**
+   * Default legacy v1 symmetric secret.
+   * @deprecated Prefer Ed25519 `privateKey`/`publicKey` and `encryptionKey`.
+   */
+  secret?: string | Buffer;
+  /** Default HKDF salt for binary AES keys or legacy v1 keys. */
+  salt?: string | Buffer;
+  /** Default watcher polling interval in **seconds** (e.g. `30` for 30 seconds). @default 1 */
+  interval?: number;
+  /** Default backward clock skew tolerance relative to `issuedAt` in ms. @default 60000 */
+  clockToleranceMs?: number;
+  /** Default maximum allowed raw JSON payload size in bytes. @default 65536 */
+  maxPayloadBytes?: number;
+  /** Default policy for accepting legacy v1 symmetric licenses. @default true */
+  allowLegacyV1?: boolean;
+  /** Default revocation list, `Set`, or synchronous boolean predicate. */
+  revokedLicenseIds?: RevocationChecker;
+}
+
+/**
  * Shared cryptographic, formatting, and resource-limit options across license operations.
  */
 export interface BaseLicenseOptions {
   /**
-   * Symmetric secret material for AES-256-GCM encryption.
-   *
-   * - For **v2** confidential payloads, prefer {@link BaseLicenseOptions.encryptionKey}
-   *   paired with Ed25519 `privateKey`/`publicKey`.
-   * - For **legacy v1** symmetric licenses (without `privateKey`/`publicKey`), this
-   *   provides symmetric authenticated encryption.
+   * Symmetric secret material for legacy v1 AES-256-GCM licenses.
    *
    * @deprecated For signing/verification, migrate to Ed25519 `privateKey`/`publicKey` (v2).
-   * For confidential v2 payload encryption, prefer `encryptionKey` with a 32-byte `Buffer`
+   * For confidential v2 payload encryption, use `encryptionKey` with a 32-byte `Buffer`
    * from `generateEncryptionKey()` or a `>= 12`-character passphrase.
    */
   secret?: string | Buffer;
@@ -109,13 +138,17 @@ export interface BaseLicenseOptions {
 
 /**
  * Options for {@link generate} when issuing a v2 Ed25519-signed license (recommended).
+ *
+ * Pass all application-specific metadata (`product`, `customer`, `plan`, `features`,
+ * `machineId`, `seats`, `region`, `limits`, etc.) in the first `data` argument.
  */
 export interface GenerateV2Options extends BaseLicenseOptions {
   /**
    * Ed25519 private signing key (PEM, PKCS8 DER `Buffer`, or `KeyObject`).
    * Keep strictly server-side; never distribute with client applications.
+   * Optional if configured via `configure({ privateKey })`.
    */
-  privateKey: Ed25519KeyInput;
+  privateKey?: Ed25519KeyInput;
 
   /**
    * License envelope format version.
@@ -152,22 +185,7 @@ export interface GenerateV2Options extends BaseLicenseOptions {
    */
   now?: ClockSource;
 
-  /** Product identifier embedded in signed v2 metadata (max 128 chars). */
-  product?: string;
-
-  /** Customer or organization identifier embedded in signed v2 metadata (max 128 chars). */
-  customer?: string;
-
-  /** License tier or plan name (e.g. `'free'`, `'pro'`, `'enterprise'`; max 64 chars). */
-  plan?: string;
-
-  /** Enabled feature permissions embedded in signed v2 metadata (deduplicated; max 256 entries). */
-  features?: string[];
-
-  /** Optional device/machine binding identifier embedded in signed v2 metadata (max 128 chars). */
-  machineId?: string;
-
-  /** Signing key identifier embedded in signed v2 metadata for zero-downtime key rotation (max 64 chars). */
+  /** Signing key identifier embedded in signed v2 envelope for zero-downtime key rotation (max 64 chars). */
   keyId?: string;
 }
 
@@ -192,11 +210,15 @@ export interface GenerateLegacyV1Options extends BaseLicenseOptions {
 }
 
 /**
- * Configuration options for {@link generate}.
+ * Cryptographic and generation configuration options for {@link generate} and {@link generateAsync}.
+ *
+ * Application-specific metadata (`product`, `customer`, `plan`, `features`, `machineId`,
+ * `seats`, `region`, `limits`, etc.) must be placed in the first `data` argument.
  */
 export interface GenerateOptions extends BaseLicenseOptions {
   /**
    * Ed25519 private signing key for v2 licenses (recommended). Keep server-side only.
+   * Optional when a default `privateKey` has been set via `configure()`.
    */
   privateKey?: Ed25519KeyInput;
   /** Explicit format version (`2` with `privateKey`, or `1` legacy symmetric with `secret`). */
@@ -211,32 +233,23 @@ export interface GenerateOptions extends BaseLicenseOptions {
   allowPastExpiry?: boolean;
   /** Optional clock override used for default `issuedAt` and `allowPastExpiry`. */
   now?: ClockSource;
-  /** Product identifier embedded in signed v2 metadata. */
-  product?: string;
-  /** Customer identifier embedded in signed v2 metadata. */
-  customer?: string;
-  /** Subscription/tier plan name embedded in signed v2 metadata. */
-  plan?: string;
-  /** Enabled feature permissions embedded in signed v2 metadata. */
-  features?: string[];
-  /** Device/machine binding identifier embedded in signed v2 metadata. */
-  machineId?: string;
-  /** Signing key identifier embedded in signed v2 metadata for key rotation. */
+  /** Signing key identifier embedded in signed v2 envelope for key rotation. */
   keyId?: string;
 }
 
 /**
- * Configuration options for {@link verify}.
+ * Simplified cryptographic verification options for {@link verify} and {@link verifyAsync}.
  */
 export interface VerifyOptions extends BaseLicenseOptions {
   /**
    * Ed25519 public verification key (PEM, SPKI DER `Buffer`, or `KeyObject`).
+   * Optional if configured via `configure({ publicKey })`.
    * Private keys are explicitly rejected with `LicenseKeyError`.
    */
   publicKey?: Ed25519KeyInput;
 
   /**
-   * Multiple Ed25519 public keys (array or `{ [keyId]: publicKey }` map) for key rotation.
+   * Multiple Ed25519 public keys (array or `{ [keyId]: publicKey }` map, max 32 keys) for key rotation.
    */
   publicKeys?: PublicKeyCollection;
 
@@ -259,30 +272,15 @@ export interface VerifyOptions extends BaseLicenseOptions {
    */
   allowLegacyV1?: boolean;
 
-  /** Require exact `product` match against signed v2 metadata. */
-  product?: string;
-
-  /** Require exact `customer` match against signed v2 metadata. */
-  customer?: string;
-
-  /** Require `plan` match (exact string or any of the listed allowed plans). */
-  plan?: string | string[];
-
-  /** Require every listed feature permission to be present in signed v2 metadata. */
-  requiredFeatures?: string[];
-
   /** Require exact `licenseId` match. */
   licenseId?: string;
 
-  /** Require exact `machineId` match against signed v2 metadata. */
-  machineId?: string;
-
-  /** Optional list, `Set`, or predicate identifying revoked license IDs. */
+  /** Optional list, `Set`, or synchronous boolean predicate identifying revoked license IDs. */
   revokedLicenseIds?: RevocationChecker;
 }
 
 /**
- * Configuration options for {@link dcrypt}.
+ * Simplified decryption options for {@link dcrypt} and {@link dcryptAsync}.
  */
 export interface DcryptOptions extends VerifyOptions {
   /**
@@ -294,7 +292,9 @@ export interface DcryptOptions extends VerifyOptions {
 }
 
 /**
- * Configuration options for {@link watch}.
+ * Simplified watcher configuration options for {@link watch}.
+ *
+ * `interval` is specified in **seconds** (converted to milliseconds internally).
  */
 export interface WatchOptions extends Omit<VerifyOptions, 'now'> {
   /**
@@ -305,9 +305,10 @@ export interface WatchOptions extends Omit<VerifyOptions, 'now'> {
   now?: ClockFunction;
 
   /**
-   * Periodic checking interval in milliseconds.
-   * A direct expiration timeout is also scheduled automatically for `expiresAt`.
-   * @default 1000
+   * Periodic checking interval in **seconds** (e.g. `30` for 30 seconds).
+   * Converted to milliseconds internally. A direct expiration timeout is also scheduled
+   * automatically for `expiresAt`.
+   * @default 1
    */
   interval?: number;
 

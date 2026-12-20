@@ -341,18 +341,16 @@ describe('4. Cryptographic key separation, KDF validation, and async APIs', () =
   });
 
   it('supports generateAsync(), verifyAsync(), and dcryptAsync() with non-blocking scrypt', async () => {
-    const data = { org: 'async-corp', seats: 99 };
+    const data = { product: 'cloud-api', org: 'async-corp', seats: 99 };
     const key = await generateAsync(data, {
       privateKey,
       encryptionKey: 'async-passphrase-2026',
-      product: 'cloud-api',
       expiry: '2029-01-01T00:00:00Z',
     });
 
     const verified = await verifyAsync(key, {
       publicKey,
       encryptionKey: 'async-passphrase-2026',
-      product: 'cloud-api',
     });
     assert.equal(verified.valid, true);
     assert.deepEqual(verified.data, data);
@@ -432,7 +430,7 @@ describe('6. Watcher renewal, stale status, and lifecycle edge cases', () => {
 
     const watcher = watch(
       key1,
-      { publicKey, interval: 5000, autoStart: false },
+      { publicKey, interval: 5, autoStart: false },
       (s) => cbCalls.push(s.licenseId)
     );
     watcher.on('valid', (s) => validCalls.push(s.licenseId));
@@ -461,7 +459,7 @@ describe('6. Watcher renewal, stale status, and lifecycle edge cases', () => {
     const key2 = generate({ n: 2 }, { privateKey, licenseId: 'stopped-2' });
 
     const renewed = [];
-    const watcher = watch(key1, { publicKey, interval: 50, autoStart: false });
+    const watcher = watch(key1, { publicKey, interval: 0.05, autoStart: false });
     watcher.on('renewed', (s) => renewed.push(s.licenseId));
 
     watcher.check();
@@ -476,7 +474,7 @@ describe('6. Watcher renewal, stale status, and lifecycle edge cases', () => {
   it('supports updateKey() transitions from valid -> invalid and restarting after stop()', async () => {
     const key1 = generate({ n: 1 }, { privateKey, licenseId: 'valid-to-invalid' });
     const events = [];
-    const watcher = watch(key1, { publicKey, interval: 40, autoStart: false });
+    const watcher = watch(key1, { publicKey, interval: 0.04, autoStart: false });
     watcher.on('valid', () => events.push('valid'));
     watcher.on('invalid', () => events.push('invalid'));
 
@@ -501,14 +499,14 @@ describe('6. Watcher renewal, stale status, and lifecycle edge cases', () => {
   it('handles destroying during an autoStart callback (no TDZ error) and stopping during an event listener', async () => {
     const key1 = generate({ n: 1 }, { privateKey, licenseId: 'cb-destroy' });
     // Because autoStart initial callback is deferred by a microtask, referencing `watcher1` directly is TDZ-safe!
-    const watcher1 = watch(key1, { publicKey, interval: 50 }, () => {
+    const watcher1 = watch(key1, { publicKey, interval: 0.05 }, () => {
       watcher1.destroy();
     });
     await delay(15);
     assert.equal(watcher1.isDestroyed, true);
     assert.equal(watcher1.isRunning, false);
 
-    const watcher2 = watch(key1, { publicKey, interval: 50, autoStart: false });
+    const watcher2 = watch(key1, { publicKey, interval: 0.05, autoStart: false });
     watcher2.on('valid', () => {
       watcher2.stop();
     });
@@ -517,16 +515,16 @@ describe('6. Watcher renewal, stale status, and lifecycle edge cases', () => {
     watcher2.destroy();
   });
 
-  it('supports async onError handlers, tracks lastCheckSucceeded/statusStale, and rejects fractional intervals', async () => {
+  it('supports async onError handlers, tracks lastCheckSucceeded/statusStale, and rejects sub-millisecond intervals', async () => {
     const key = generate({ ok: true }, { privateKey });
-    assert.throws(() => watch(key, { publicKey, interval: 100.5 }), LicenseValidationError);
+    assert.throws(() => watch(key, { publicKey, interval: 0.0005 }), LicenseValidationError);
 
     let failNow = false;
     let onErrorCalled = 0;
 
     const watcher = watch(key, {
       publicKey,
-      interval: 50,
+      interval: 0.05,
       autoStart: false,
       now: () => {
         if (failNow) throw new Error('Transient clock error');

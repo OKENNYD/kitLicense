@@ -25,7 +25,7 @@ function hasTsc() {
   }
 }
 
-describe('kit-license/react TypeScript declarations & IntelliSense', () => {
+describe('@okennyd/kisense/react TypeScript declarations & IntelliSense', () => {
   it('exposes ./react subpath export and optional react peerDependency in package.json', () => {
     const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
     assert.equal(pkgJson.exports['./react'].import.default, './react/index.mjs');
@@ -37,12 +37,12 @@ describe('kit-license/react TypeScript declarations & IntelliSense', () => {
     assert.ok(pkgJson.files.includes('react/'));
   });
 
-  it('type-checks kit-license/react in TSX ESM, CTS CJS, and JS checkJs consumer projects', () => {
+  it('type-checks @okennyd/kisense/react in TSX ESM and JS checkJs consumer projects', () => {
     if (!hasTsc()) return;
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-license-react-types-'));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kisense-react-types-'));
     try {
-      const installedPkgDir = path.join(tmpDir, 'node_modules', 'kit-license');
+      const installedPkgDir = path.join(tmpDir, 'node_modules', '@okennyd', 'kisense');
       fs.mkdirSync(installedPkgDir, { recursive: true });
       fs.copyFileSync(path.join(pkgRoot, 'package.json'), path.join(installedPkgDir, 'package.json'));
       fs.cpSync(path.join(pkgRoot, 'types'), path.join(installedPkgDir, 'types'), { recursive: true });
@@ -89,24 +89,28 @@ declare function require(id: string): any;
         path.join(tmpDir, 'app.tsx'),
         `
 import {
+  configure,
+  resetConfiguration,
   LicenseGuard,
   useLicense,
   verifyBrowser,
   watchBrowser,
   type LicenseGuardProps,
   type UseLicenseResult,
-} from 'kit-license/react';
+} from '@okennyd/kisense/react';
 
 interface VensalePayload {
   [key: string]: unknown;
+  product: string;
   seats: number;
 }
 
 export function App(props: { licenseKey: string; publicKey: string }) {
+  configure({ publicKey: props.publicKey });
+
   const hook: UseLicenseResult<VensalePayload> = useLicense<VensalePayload>(props.licenseKey, {
     publicKey: props.publicKey,
-    product: 'vensale',
-    checkInterval: 30_000,
+    checkInterval: 30,
     onStatusChange: (status, prev) => {
       void status.valid;
       void prev?.status;
@@ -123,9 +127,9 @@ export function App(props: { licenseKey: string; publicKey: string }) {
 
   const guardProps: LicenseGuardProps<VensalePayload> = {
     license: props.licenseKey,
-    options: { publicKey: props.publicKey, product: 'vensale' },
+    options: { publicKey: props.publicKey },
     redirectTo: '/license-status',
-    checkInterval: 10_000,
+    checkInterval: 10,
     fallback: 'Loading...',
     invalidFallback: (st) => st.status,
     errorFallback: (err) => err.message,
@@ -136,12 +140,14 @@ export function App(props: { licenseKey: string; publicKey: string }) {
   };
   void guardProps;
 
+  resetConfiguration();
+
   return (
     <LicenseGuard<VensalePayload>
       license={props.licenseKey}
-      options={{ publicKey: props.publicKey, product: 'vensale' }}
+      options={{ publicKey: props.publicKey }}
       redirectTo="/license-status"
-      checkInterval={10_000}
+      checkInterval={10}
       invalidFallback={(st) => st.reason}
       onRenewed={(next, prev) => {
         void next.licenseId;
@@ -156,8 +162,10 @@ export function App(props: { licenseKey: string; publicKey: string }) {
 }
 
 export async function checkOnce(key: string, publicKey: string) {
-  const r = await verifyBrowser<VensalePayload>(key, { publicKey, product: 'vensale' });
-  const w = watchBrowser<VensalePayload>(key, { publicKey, interval: 5000 });
+  const r = await verifyBrowser<VensalePayload>(key, { publicKey });
+  const w = watchBrowser<VensalePayload>(key, { publicKey, interval: 5 });
+  const ms: number = w.intervalMs;
+  void ms;
   w.on('renewed', (next, prev) => {
     void next.licenseId;
     void prev.licenseId;
@@ -166,9 +174,11 @@ export async function checkOnce(key: string, publicKey: string) {
   return r;
 }
 
-// Negative type safety check:
+// Negative type safety checks:
 // @ts-expect-error invalid event name on browser watcher
 watchBrowser('1234-5678', { publicKey: 'pem' }).on('bogus', () => {});
+// @ts-expect-error application-specific product option must not be accepted in browser verify options
+void verifyBrowser('1234-5678', { publicKey: 'pem', product: 'vensale' });
 `
       );
 
@@ -176,7 +186,9 @@ watchBrowser('1234-5678', { publicKey: 'pem' }).on('bogus', () => {});
       fs.writeFileSync(
         path.join(tmpDir, 'consumer.mjs'),
         `
-import { LicenseGuard, useLicense, verifyBrowser } from 'kit-license/react';
+import { configure, resetConfiguration, LicenseGuard, useLicense, verifyBrowser } from '@okennyd/kisense/react';
+void configure;
+void resetConfiguration;
 void LicenseGuard;
 void useLicense;
 void verifyBrowser;

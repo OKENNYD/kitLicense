@@ -9,61 +9,58 @@ const {
 } = require('./crypto/keys');
 const {
   MAX_INTERVAL_MS,
-  validateOptionsObject,
+  assertAllowedOptionKeys,
   validateOptionalBoolean,
   resolveOptionalEncryptionKeyWithSource,
   validateLength,
-  validateInterval,
+  validateIntervalSeconds,
   validateMaxPayloadBytes,
   validateClockTolerance,
-  validateMetadataConstraints,
+  validateVerificationConstraints,
   resolveNow,
 } = require('./utils/validation');
+const { mergeWithConfig, getDefaultConfig } = require('./config');
 const { LicenseError, LicenseValidationError } = require('./errors');
 
 const DEFAULT_RUNTIME_ROLLBACK_TOLERANCE_MS = 5000;
 
-/**
- * Determine whether two consecutive valid license verification results represent
- * a license renewal (changed licenseId, expiresAt, version, metadata, or key).
- *
- * @param {object} prevStatus
- * @param {object} nextStatus
- * @param {string|null} prevKey
- * @param {string} nextKey
- * @returns {boolean}
- */
+const WATCH_ALLOWED_OPTIONS = new Set([
+  'interval',
+  'publicKey',
+  'publicKeys',
+  'encryptionKey',
+  'secret',
+  'salt',
+  'length',
+  'strictLength',
+  'maxPayloadBytes',
+  'clockToleranceMs',
+  'now',
+  'allowLegacyV1',
+  'licenseId',
+  'revokedLicenseIds',
+  'autoStart',
+  'unref',
+  'detectClockRollback',
+  'onError',
+]);
+
 function isLicenseRenewal(prevStatus, nextStatus, prevKey, nextKey) {
   if (!prevStatus || !prevStatus.valid || !nextStatus || !nextStatus.valid) {
     return false;
   }
-
-  if (prevStatus.licenseId !== nextStatus.licenseId) {
-    return true;
-  }
-
-  if (prevStatus.expiresAt !== nextStatus.expiresAt) {
-    return true;
-  }
-
-  if (prevStatus.version !== nextStatus.version) {
-    return true;
-  }
-
-  if (JSON.stringify(prevStatus.metadata) !== JSON.stringify(nextStatus.metadata)) {
-    return true;
-  }
-
-  if (prevKey !== null && prevKey !== nextKey) {
-    return true;
-  }
-
+  if (prevStatus.licenseId !== nextStatus.licenseId) return true;
+  if (prevStatus.expiresAt !== nextStatus.expiresAt) return true;
+  if (prevStatus.version !== nextStatus.version) return true;
+  if (JSON.stringify(prevStatus.metadata) !== JSON.stringify(nextStatus.metadata)) return true;
+  if (prevKey !== null && prevKey !== nextKey) return true;
   return false;
 }
 
 /**
  * Periodically monitors a numeric license key's validity, expiration (via both
- * periodic checks and a direct expiration deadline timer), renewals, and clock integrity.
+ * periodic checks configured in **seconds** and a direct expiration deadline timer),
+ * renewals, and clock integrity.
  *
  * Events:
  * - 'valid'   (status)
@@ -76,23 +73,33 @@ function isLicenseRenewal(prevStatus, nextStatus, prevKey, nextKey) {
 class LicenseWatcher extends EventEmitter {
   /**
    * @param {string} key
-   * @param {object} options
-   * @param {(status: object) => (void|Promise<void>)} [callback]
+   * @param {object} [options]
+   * @param {(status: object, watcher: LicenseWatcher) => (void|Promise<void>)} [callback]
+   * @param {object} [baseConfig]
    */
-  constructor(key, options, callback) {
+  constructor(key, options, callback, baseConfig = getDefaultConfig()) {
     super();
 
-    // Validate all configuration upfront before any cryptographic or timer operations
-    const opts = validateOptionsObject(options);
+    // Support 2-arg shorthand: new LicenseWatcher(key, callback)
+    let explicitOptions = options;
+    let resolvedCallback = callback;
+    if (typeof options === 'function' && callback === undefined) {
+      explicitOptions = undefined;
+      resolvedCallback = options;
+    }
+
+    const opts = mergeWithConfig(baseConfig, explicitOptions, WATCH_ALLOWED_OPTIONS);
+    assertAllowedOptionKeys(opts, WATCH_ALLOWED_OPTIONS, 'watch()');
+
     validateSalt(opts.salt);
     const verificationKeys = normalizeVerificationKeys(opts);
     const { key: encryptionKey, source: encryptionKeySource } =
       resolveOptionalEncryptionKeyWithSource(opts);
     validateLength(opts.length);
-    const interval = validateInterval(opts.interval);
+    const { intervalSeconds, intervalMs } = validateIntervalSeconds(opts.interval);
     validateMaxPayloadBytes(opts.maxPayloadBytes);
     validateClockTolerance(opts.clockToleranceMs);
-    validateMetadataConstraints(opts);
+    validateVerificationConstraints(opts);
 
     validateOptionalBoolean(opts.strictLength, 'strictLength', false);
     validateOptionalBoolean(opts.allowLegacyV1, 'allowLegacyV1', true);
@@ -110,7 +117,7 @@ class LicenseWatcher extends EventEmitter {
 
     if (verificationKeys.entries.length === 0 && encryptionKey === null) {
       throw new LicenseValidationError(
-        'At least one verification credential ("publicKey", "publicKeys", or legacy "secret") must be provided.'
+        'A verification public key is required. Pass "publicKey" (or "publicKeys") or configure defaults via configure().'
       );
     }
 
@@ -120,7 +127,11 @@ class LicenseWatcher extends EventEmitter {
       );
     }
 
-    if (callback !== undefined && callback !== null && typeof callback !== 'function') {
+    if (
+      resolvedCallback !== undefined &&
+      resolvedCallback !== null &&
+      typeof resolvedCallback !== 'function'
+    ) {
       throw new LicenseValidationError('Watcher callback must be a function.');
     }
 
@@ -134,9 +145,33 @@ class LicenseWatcher extends EventEmitter {
 
     this._key = key;
     this._lastCheckedKey = null;
-    this._options = { ...opts };
-    this._interval = interval;
-    this._callback = callback || null;
+
+    // Build clean verify-only options snapshot (excludes watcher-only keys)
+    const verifyOpts = {};
+    for (const k of [
+      'publicKey',
+      'publicKeys',
+      'encryptionKey',
+      'secret',
+      'salt',
+      'length',
+      'strictLength',
+      'maxPayloadBytes',
+      'clockToleranceMs',
+      'now',
+      'allowLegacyV1',
+      'licenseId',
+      'revokedLicenseIds',
+    ]) {
+      if (opts[k] !== undefined) {
+        verifyOpts[k] = opts[k];
+      }
+    }
+    this._verifyOptions = verifyOpts;
+
+    this._interval = intervalSeconds;
+    this._intervalMs = intervalMs;
+    this._callback = resolvedCallback || null;
     this._onError = opts.onError || null;
     this._unref = unref;
     this._detectClockRollback = detectClockRollback;
@@ -167,83 +202,65 @@ class LicenseWatcher extends EventEmitter {
     }
   }
 
-  /** Whether the watcher polling timer is currently active. */
   get isRunning() {
     return this._running;
   }
 
-  /** Whether this watcher has been permanently destroyed. */
   get isDestroyed() {
     return this._destroyed;
   }
 
-  /** Most recent license verification status, or null before the first check. */
   get status() {
     return this._status;
   }
 
-  /** Most recent verification result where `valid === true`, or null if never valid. */
   get lastValidStatus() {
     return this._lastValidStatus;
   }
 
-  /** Most recent unexpected internal/callback/listener error captured by the watcher, or null. */
   get lastError() {
     return this._lastError;
   }
 
-  /** Epoch millisecond timestamp of the most recent completed check, or null. */
   get lastCheckedAt() {
     return this._lastCheckedAt;
   }
 
-  /** True if the latest check encountered an internal failure rather than producing a license status. */
   get lastCheckFailed() {
     return this._lastCheckFailed;
   }
 
-  /** True if at least one check has completed and the most recent check succeeded without internal error. */
   get lastCheckSucceeded() {
     return this._lastCheckedAt !== null && !this._lastCheckFailed;
   }
 
-  /** True when the cached `status` is stale because the most recent check failed internally. */
   get statusStale() {
     return this._lastCheckFailed && this._status !== null;
   }
 
-  /** Polling interval in milliseconds. */
+  /** Configured polling interval in seconds. */
   get interval() {
     return this._interval;
   }
 
-  /** Get the latest license verification status. */
+  /** Internal polling interval in milliseconds (`interval * 1000`). */
+  get intervalMs() {
+    return this._intervalMs;
+  }
+
   getStatus() {
     return this._status;
   }
 
-  /** Get the most recent valid license verification result, or null if never valid. */
   getLastValidStatus() {
     return this._lastValidStatus;
   }
 
-  /**
-   * Start (or resume) periodic monitoring and direct expiration scheduling.
-   * Safe to call multiple times (idempotent while running; prevents duplicate timers).
-   *
-   * @returns {this}
-   */
   start() {
     this._assertNotDestroyed();
     return this._startInternal(false);
   }
 
-  /**
-   * Stop periodic monitoring and clean up both the polling interval and expiry timeout.
-   * Safe to call multiple times (idempotent).
-   *
-   * @returns {this}
-   */
   stop() {
     this._running = false;
     this._generation += 1;
@@ -251,12 +268,6 @@ class LicenseWatcher extends EventEmitter {
     return this;
   }
 
-  /**
-   * Permanently stop monitoring, clean up all timers, zero-fill cached derived keys,
-   * release callbacks, and remove all listeners. Safe to call multiple times.
-   *
-   * @returns {this}
-   */
   destroy() {
     if (this._destroyed) {
       return this;
@@ -270,24 +281,11 @@ class LicenseWatcher extends EventEmitter {
     return this;
   }
 
-  /**
-   * Manually trigger an immediate license check.
-   *
-   * @returns {object|null}
-   */
   check() {
     this._assertNotDestroyed();
     return this._runCheck(false);
   }
 
-  /**
-   * Replace the watched license key (e.g. after license renewal), re-check immediately,
-   * emit `'renewed'` when transitioning from one valid license to a newer valid license,
-   * and reschedule the direct expiration timer (if running).
-   *
-   * @param {string} newKey
-   * @returns {object|null}
-   */
   updateKey(newKey) {
     this._assertNotDestroyed();
     if (typeof newKey !== 'string' || newKey.trim().length === 0) {
@@ -299,11 +297,6 @@ class LicenseWatcher extends EventEmitter {
     return this._runCheck(false);
   }
 
-  /**
-   * Allow the Node.js event loop to exit even if this watcher is active.
-   *
-   * @returns {this}
-   */
   unref() {
     this._unref = true;
     if (this._timer && typeof this._timer.unref === 'function') {
@@ -315,11 +308,6 @@ class LicenseWatcher extends EventEmitter {
     return this;
   }
 
-  /**
-   * Keep the Node.js event loop active while this watcher is running.
-   *
-   * @returns {this}
-   */
   ref() {
     this._unref = false;
     if (this._timer && typeof this._timer.ref === 'function') {
@@ -331,7 +319,6 @@ class LicenseWatcher extends EventEmitter {
     return this;
   }
 
-  /** @private */
   _assertNotDestroyed() {
     if (this._destroyed) {
       throw new LicenseError(
@@ -341,7 +328,6 @@ class LicenseWatcher extends EventEmitter {
     }
   }
 
-  /** @private */
   _clearKdfCache() {
     for (const buf of this._kdfCache.values()) {
       if (Buffer.isBuffer(buf)) {
@@ -351,7 +337,6 @@ class LicenseWatcher extends EventEmitter {
     this._kdfCache.clear();
   }
 
-  /** @private */
   _clearExpiryTimer() {
     if (this._expiryTimer !== null) {
       clearTimeout(this._expiryTimer);
@@ -360,7 +345,6 @@ class LicenseWatcher extends EventEmitter {
     this._scheduledExpiresAt = null;
   }
 
-  /** @private */
   _clearTimers() {
     if (this._timer !== null) {
       clearInterval(this._timer);
@@ -369,7 +353,6 @@ class LicenseWatcher extends EventEmitter {
     this._clearExpiryTimer();
   }
 
-  /** @private */
   _syncExpiryTimer(status) {
     if (!this._running || this._destroyed) {
       this._clearExpiryTimer();
@@ -410,7 +393,6 @@ class LicenseWatcher extends EventEmitter {
     }
   }
 
-  /** @private */
   _startInternal(deferEvents) {
     if (this._running || this._timer !== null) {
       return this;
@@ -430,7 +412,7 @@ class LicenseWatcher extends EventEmitter {
         return;
       }
       this._runCheck(false);
-    }, this._interval);
+    }, this._intervalMs);
 
     if (this._unref && typeof this._timer.unref === 'function') {
       this._timer.unref();
@@ -443,13 +425,12 @@ class LicenseWatcher extends EventEmitter {
     return this;
   }
 
-  /** @private */
   _runCheck(deferEvents) {
     let nextStatus;
     let currentNowMs;
 
     try {
-      currentNowMs = resolveNow(this._options.now);
+      currentNowMs = resolveNow(this._verifyOptions.now);
 
       if (
         this._detectClockRollback &&
@@ -477,10 +458,12 @@ class LicenseWatcher extends EventEmitter {
         if (this._maxObservedNowMs === null || currentNowMs > this._maxObservedNowMs) {
           this._maxObservedNowMs = currentNowMs;
         }
+        // Pass empty baseConfig since watcher already resolved its configuration snapshot
         nextStatus = verifyInternal(
           this._key,
-          { ...this._options, now: currentNowMs },
-          this._kdfCache
+          { ...this._verifyOptions, now: currentNowMs },
+          this._kdfCache,
+          {}
         );
       }
     } catch (err) {
@@ -530,8 +513,6 @@ class LicenseWatcher extends EventEmitter {
       };
 
       if (deferEvents) {
-        // Defer both callback and event dispatch by one microtask on automatic startup
-        // so `const watcher = watch(...)` finishes assignment before callbacks reference `watcher`.
         queueMicrotask(() => {
           if (!this._running || this._destroyed || this._generation !== gen) {
             return;
@@ -546,7 +527,6 @@ class LicenseWatcher extends EventEmitter {
     return nextStatus;
   }
 
-  /** @private */
   _safeEmit(eventName, ...args) {
     if (this._destroyed) {
       return;
@@ -570,7 +550,6 @@ class LicenseWatcher extends EventEmitter {
     }
   }
 
-  /** @private */
   _invokeCallback(status, deferEvents) {
     try {
       const result = this._callback(status, this);
@@ -584,7 +563,6 @@ class LicenseWatcher extends EventEmitter {
     }
   }
 
-  /** @private */
   _handleError(rawError, deferEvents) {
     const err = rawError instanceof Error ? rawError : new Error(String(rawError));
     this._lastError = err;
@@ -593,12 +571,10 @@ class LicenseWatcher extends EventEmitter {
       try {
         const res = this._onError(err);
         if (res && typeof res.then === 'function') {
-          res.then(undefined, () => {
-            // Prevent unhandled rejections from async onError handlers
-          });
+          res.then(undefined, () => {});
         }
       } catch {
-        // Never allow an onError handler to crash the watcher loop
+        // Isolate onError failures
       }
     }
 
@@ -611,12 +587,10 @@ class LicenseWatcher extends EventEmitter {
         try {
           const result = listener.call(this, err);
           if (result && typeof result.then === 'function') {
-            result.then(undefined, () => {
-              // Suppress recursive unhandled rejections from error listeners
-            });
+            result.then(undefined, () => {});
           }
         } catch {
-          // Suppress recursive throws from error listeners
+          // Suppress recursive throws
         }
       }
     };
@@ -629,19 +603,27 @@ class LicenseWatcher extends EventEmitter {
   }
 }
 
+function watchWithConfig(key, options, callback, baseConfig) {
+  return new LicenseWatcher(key, options, callback, baseConfig);
+}
+
 /**
  * Create and start a watcher that periodically checks license validity and expiration.
+ * `options.interval` is specified in **seconds** (default `1` second) and converted
+ * to milliseconds internally.
  *
  * @param {string} key Numeric license key to monitor.
- * @param {object} options
- * @param {(status: object) => (void|Promise<void>)} [callback] Optional sync or async callback.
+ * @param {object|((status: object, watcher: LicenseWatcher) => (void|Promise<void>))} [options]
+ * @param {(status: object, watcher: LicenseWatcher) => (void|Promise<void>)} [callback]
  * @returns {LicenseWatcher}
  */
 function watch(key, options, callback) {
-  return new LicenseWatcher(key, options, callback);
+  return new LicenseWatcher(key, options, callback, getDefaultConfig());
 }
 
 module.exports = {
+  WATCH_ALLOWED_OPTIONS,
   watch,
+  watchWithConfig,
   LicenseWatcher,
 };

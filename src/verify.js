@@ -15,16 +15,17 @@ const {
 } = require('./crypto/envelope');
 const { parseNumericLicense } = require('./utils/parser');
 const {
-  validateOptionsObject,
+  assertAllowedOptionKeys,
   validateOptionalBoolean,
   resolveOptionalEncryptionKeyWithSource,
   validateLength,
   validateMaxPayloadBytes,
   validateClockTolerance,
-  validateMetadataConstraints,
-  assertMetadataMatches,
+  validateVerificationConstraints,
+  assertVerificationConstraintsMatch,
   resolveNow,
 } = require('./utils/validation');
+const { mergeWithConfig, getDefaultConfig } = require('./config');
 const {
   LicenseValidationError,
   LicenseFormatError,
@@ -36,13 +37,22 @@ const {
   LicenseExpiredError,
 } = require('./errors');
 
-/**
- * Determine whether an error represents a license defect (returns `{ valid: false, status: 'invalid' }`)
- * as opposed to a configuration or unexpected internal error (which must throw).
- *
- * @param {unknown} err
- * @returns {boolean}
- */
+const VERIFY_ALLOWED_OPTIONS = new Set([
+  'publicKey',
+  'publicKeys',
+  'encryptionKey',
+  'secret',
+  'salt',
+  'length',
+  'strictLength',
+  'maxPayloadBytes',
+  'clockToleranceMs',
+  'now',
+  'allowLegacyV1',
+  'licenseId',
+  'revokedLicenseIds',
+]);
+
 function isLicenseDefectError(err) {
   return (
     err instanceof LicenseFormatError ||
@@ -57,11 +67,11 @@ function isLicenseDefectError(err) {
 
 /**
  * Validate all verification configuration upfront before touching the license key.
- *
- * @param {object} options
  */
-function prepareVerificationOptions(options) {
-  const opts = validateOptionsObject(options);
+function prepareVerificationOptions(options, baseConfig) {
+  const opts = mergeWithConfig(baseConfig, options, VERIFY_ALLOWED_OPTIONS);
+  assertAllowedOptionKeys(opts, VERIFY_ALLOWED_OPTIONS, 'verify()');
+
   validateSalt(opts.salt);
   const targetLength = validateLength(opts.length);
   const strictLength = validateOptionalBoolean(opts.strictLength, 'strictLength', false);
@@ -71,7 +81,7 @@ function prepareVerificationOptions(options) {
   const verificationKeys = normalizeVerificationKeys(opts);
   const { key: encryptionKey, source: encryptionKeySource } =
     resolveOptionalEncryptionKeyWithSource(opts);
-  const constraints = validateMetadataConstraints(opts);
+  const constraints = validateVerificationConstraints(opts);
 
   if (encryptionKeySource === 'encryptionKey') {
     validateV2EncryptionKey(encryptionKey);
@@ -79,7 +89,7 @@ function prepareVerificationOptions(options) {
 
   if (verificationKeys.entries.length === 0 && encryptionKey === null) {
     throw new LicenseValidationError(
-      'At least one verification credential ("publicKey", "publicKeys", or legacy "secret") must be provided.'
+      'A verification public key is required. Pass "publicKey" (or "publicKeys") or configure defaults via configure().'
     );
   }
 
@@ -202,14 +212,10 @@ function buildV1Result(data, expiryMs, nowMs) {
 }
 
 /**
- * Internal verification supporting optional instance-scoped keyCache (used by LicenseWatcher).
- *
- * @param {string} key
- * @param {object} options
- * @param {Map<string, Buffer>} [keyCache]
+ * Internal verification supporting custom baseConfig and instance-scoped keyCache.
  */
-function verifyInternal(key, options, keyCache) {
-  const ctx = prepareVerificationOptions(options);
+function verifyInternal(key, options, keyCache, baseConfig = getDefaultConfig()) {
+  const ctx = prepareVerificationOptions(options, baseConfig);
   let detectedVersion = null;
 
   try {
@@ -239,7 +245,7 @@ function verifyInternal(key, options, keyCache) {
       }
 
       const unpacked = verifyAndUnpackV2Envelope(envelope, ctx.verificationKeys);
-      assertMetadataMatches(unpacked, ctx.constraints);
+      assertVerificationConstraintsMatch(unpacked, ctx.constraints);
 
       if (ctx.nowMs < unpacked.issuedAtMs - ctx.clockToleranceMs) {
         throw new LicenseClockError(
@@ -287,7 +293,7 @@ function verifyInternal(key, options, keyCache) {
         maxPayloadBytes: ctx.maxPayloadBytes,
       });
 
-      assertMetadataMatches({ licenseId: null, metadata: null }, ctx.constraints);
+      assertVerificationConstraintsMatch({ licenseId: null }, ctx.constraints);
       return buildV1Result(data, expiryMs, ctx.nowMs);
     }
 
@@ -302,26 +308,8 @@ function verifyInternal(key, options, keyCache) {
   }
 }
 
-/**
- * Synchronously verify a numeric license key.
- *
- * @param {string} key
- * @param {object} options
- */
-function verify(key, options) {
-  return verifyInternal(key, options, undefined);
-}
-
-/**
- * Asynchronously verify a numeric license key using non-blocking scrypt when
- * decrypting passphrase-encrypted v2 payloads.
- *
- * @param {string} key
- * @param {object} options
- * @returns {Promise<object>}
- */
-async function verifyAsync(key, options) {
-  const ctx = prepareVerificationOptions(options);
+async function verifyAsyncWithConfig(key, options, baseConfig) {
+  const ctx = prepareVerificationOptions(options, baseConfig);
   let detectedVersion = null;
 
   try {
@@ -351,7 +339,7 @@ async function verifyAsync(key, options) {
       }
 
       const unpacked = verifyAndUnpackV2Envelope(envelope, ctx.verificationKeys);
-      assertMetadataMatches(unpacked, ctx.constraints);
+      assertVerificationConstraintsMatch(unpacked, ctx.constraints);
 
       if (ctx.nowMs < unpacked.issuedAtMs - ctx.clockToleranceMs) {
         throw new LicenseClockError(
@@ -398,7 +386,7 @@ async function verifyAsync(key, options) {
         maxPayloadBytes: ctx.maxPayloadBytes,
       });
 
-      assertMetadataMatches({ licenseId: null, metadata: null }, ctx.constraints);
+      assertVerificationConstraintsMatch({ licenseId: null }, ctx.constraints);
       return buildV1Result(data, expiryMs, ctx.nowMs);
     }
 
@@ -413,8 +401,33 @@ async function verifyAsync(key, options) {
   }
 }
 
+/**
+ * Synchronously verify a numeric license key.
+ * Uses `options.publicKey` (or configured defaults from `configure()`).
+ *
+ * @param {string} key
+ * @param {object} [options]
+ */
+function verify(key, options) {
+  return verifyInternal(key, options, undefined, getDefaultConfig());
+}
+
+/**
+ * Asynchronously verify a numeric license key using non-blocking scrypt when
+ * decrypting passphrase-encrypted v2 payloads.
+ *
+ * @param {string} key
+ * @param {object} [options]
+ * @returns {Promise<object>}
+ */
+async function verifyAsync(key, options) {
+  return verifyAsyncWithConfig(key, options, getDefaultConfig());
+}
+
 module.exports = {
+  VERIFY_ALLOWED_OPTIONS,
   verify,
   verifyAsync,
   verifyInternal,
+  verifyAsyncWithConfig,
 };

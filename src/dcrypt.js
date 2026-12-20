@@ -10,21 +10,23 @@ const {
   FORMAT_VERSION_V1,
   FORMAT_VERSION_V2,
   verifyAndUnpackV2Envelope,
+  unpackV2Envelope,
   decodeV2Body,
   decodeV2BodyAsync,
 } = require('./crypto/envelope');
 const { parseNumericLicense } = require('./utils/parser');
 const {
-  validateOptionsObject,
+  assertAllowedOptionKeys,
   validateOptionalBoolean,
   resolveOptionalEncryptionKeyWithSource,
   validateLength,
   validateMaxPayloadBytes,
   validateClockTolerance,
-  validateMetadataConstraints,
-  assertMetadataMatches,
+  validateVerificationConstraints,
+  assertVerificationConstraintsMatch,
   resolveNow,
 } = require('./utils/validation');
+const { mergeWithConfig, getDefaultConfig } = require('./config');
 const {
   LicenseValidationError,
   LicenseKeyError,
@@ -34,14 +36,36 @@ const {
   LicenseExpiredError,
 } = require('./errors');
 
+const DCRYPT_ALLOWED_OPTIONS = new Set([
+  'encryptionKey',
+  'publicKey',
+  'publicKeys',
+  'secret',
+  'salt',
+  'checkExpiry',
+  'now',
+  'clockToleranceMs',
+  'length',
+  'strictLength',
+  'maxPayloadBytes',
+  'allowLegacyV1',
+  'licenseId',
+  'revokedLicenseIds',
+]);
+
 /**
- * Shared upfront validation and envelope verification for `dcrypt()` and `dcryptAsync()`.
+ * Shared upfront validation and envelope authentication for `dcrypt()` and `dcryptAsync()`.
  *
- * @param {string} key
- * @param {object} options
+ * - For **encrypted v2** licenses: verifies Ed25519 signature first whenever `publicKey`
+ *   (or `publicKeys`) is provided or configured; also supports direct decryption with
+ *   `{ encryptionKey }` alone (authenticated via AES-256-GCM ciphertext + header AAD).
+ * - For **signed-only (unencrypted) v2** licenses: requires `publicKey` (or `publicKeys`).
+ * - For **legacy v1** licenses: requires `secret`.
  */
-function prepareDcrypt(key, options) {
-  const opts = validateOptionsObject(options);
+function prepareDcrypt(key, options, baseConfig) {
+  const opts = mergeWithConfig(baseConfig, options, DCRYPT_ALLOWED_OPTIONS);
+  assertAllowedOptionKeys(opts, DCRYPT_ALLOWED_OPTIONS, 'dcrypt()');
+
   validateSalt(opts.salt);
   const targetLength = validateLength(opts.length);
   const strictLength = validateOptionalBoolean(opts.strictLength, 'strictLength', false);
@@ -52,7 +76,7 @@ function prepareDcrypt(key, options) {
   const verificationKeys = normalizeVerificationKeys(opts);
   const { key: encryptionKey, source: encryptionKeySource } =
     resolveOptionalEncryptionKeyWithSource(opts);
-  const constraints = validateMetadataConstraints(opts);
+  const constraints = validateVerificationConstraints(opts);
 
   if (encryptionKeySource === 'encryptionKey') {
     validateV2EncryptionKey(encryptionKey);
@@ -60,7 +84,7 @@ function prepareDcrypt(key, options) {
 
   if (verificationKeys.entries.length === 0 && encryptionKey === null) {
     throw new LicenseValidationError(
-      'At least one credential ("publicKey", "publicKeys", or "secret"/"encryptionKey") must be provided.'
+      'At least one credential ("encryptionKey", "publicKey"/"publicKeys", or legacy "secret") must be provided or configured via configure().'
     );
   }
 
@@ -79,14 +103,22 @@ function prepareDcrypt(key, options) {
   const version = envelope.readUInt8(0);
 
   if (version === FORMAT_VERSION_V2) {
-    if (verificationKeys.entries.length === 0) {
-      throw new LicenseKeyError(
-        'Cannot authenticate a v2 signed license without "publicKey" or "publicKeys".'
-      );
+    let unpacked;
+
+    if (verificationKeys.entries.length > 0) {
+      // Verify Ed25519 signature FIRST before parsing whenever a public key is available
+      unpacked = verifyAndUnpackV2Envelope(envelope, verificationKeys);
+    } else {
+      // No publicKey supplied: only allowed for encrypted v2 licenses (AES-256-GCM authenticates header AAD + body)
+      unpacked = unpackV2Envelope(envelope);
+      if (!unpacked.isEncrypted) {
+        throw new LicenseKeyError(
+          'This v2 license is not encrypted; provide "publicKey" (or "publicKeys") to authenticate and recover its data.'
+        );
+      }
     }
 
-    const unpacked = verifyAndUnpackV2Envelope(envelope, verificationKeys);
-    assertMetadataMatches(unpacked, constraints);
+    assertVerificationConstraintsMatch(unpacked, constraints);
 
     if (checkExpiry) {
       const nowMs = resolveNow(opts.now);
@@ -106,7 +138,7 @@ function prepareDcrypt(key, options) {
 
     if (unpacked.isEncrypted && encryptionKey === null) {
       throw new LicenseKeyError(
-        'This v2 license payload is encrypted; provide "encryptionKey" or "secret" alongside "publicKey" to decrypt it.'
+        'This v2 license payload is encrypted; provide "encryptionKey" (or configure it via configure()) to decrypt it.'
       );
     }
 
@@ -139,7 +171,7 @@ function prepareDcrypt(key, options) {
       maxPayloadBytes,
     });
 
-    assertMetadataMatches({ licenseId: null, metadata: null }, constraints);
+    assertVerificationConstraintsMatch({ licenseId: null }, constraints);
 
     if (checkExpiry && expiryMs !== null) {
       const nowMs = resolveNow(opts.now);
@@ -159,15 +191,8 @@ function prepareDcrypt(key, options) {
   });
 }
 
-/**
- * Synchronously authenticate, optionally decrypt, and recover the original JSON payload object.
- *
- * @param {string} key
- * @param {object} options
- * @returns {object}
- */
-function dcrypt(key, options) {
-  const prepared = prepareDcrypt(key, options);
+function dcryptWithConfig(key, options, baseConfig) {
+  const prepared = prepareDcrypt(key, options, baseConfig);
   if (prepared.version === FORMAT_VERSION_V1) {
     return prepared.data;
   }
@@ -178,16 +203,8 @@ function dcrypt(key, options) {
   });
 }
 
-/**
- * Asynchronously authenticate, optionally decrypt (using non-blocking scrypt), and recover
- * the original JSON payload object.
- *
- * @param {string} key
- * @param {object} options
- * @returns {Promise<object>}
- */
-async function dcryptAsync(key, options) {
-  const prepared = prepareDcrypt(key, options);
+async function dcryptAsyncWithConfig(key, options, baseConfig) {
+  const prepared = prepareDcrypt(key, options, baseConfig);
   if (prepared.version === FORMAT_VERSION_V1) {
     return prepared.data;
   }
@@ -198,7 +215,32 @@ async function dcryptAsync(key, options) {
   });
 }
 
+/**
+ * Synchronously decrypt and recover the original JSON payload object.
+ *
+ * @param {string} key
+ * @param {object} [options]
+ * @returns {object}
+ */
+function dcrypt(key, options) {
+  return dcryptWithConfig(key, options, getDefaultConfig());
+}
+
+/**
+ * Asynchronously decrypt (using non-blocking scrypt) and recover the original JSON payload object.
+ *
+ * @param {string} key
+ * @param {object} [options]
+ * @returns {Promise<object>}
+ */
+async function dcryptAsync(key, options) {
+  return dcryptAsyncWithConfig(key, options, getDefaultConfig());
+}
+
 module.exports = {
+  DCRYPT_ALLOWED_OPTIONS,
   dcrypt,
   dcryptAsync,
+  dcryptWithConfig,
+  dcryptAsyncWithConfig,
 };
